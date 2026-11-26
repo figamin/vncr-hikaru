@@ -526,15 +526,26 @@ class VNPages(commands.Cog):
     async def _jiten(self, vndb_id: str, *, need_cover: bool = False) -> Optional[JitenInfo]:
         try:
             async with JitenClient() as jiten:
-                return await jiten.get_by_vndb_id(vndb_id, need_cover=need_cover)
+                if need_cover:
+                    try:
+                        return await jiten.get_by_vndb_id(vndb_id, need_cover=True)
+                    except TypeError:
+                        return await jiten.get_by_vndb_id(vndb_id)
+                return await jiten.get_by_vndb_id(vndb_id)
         except Exception as e:  # noqa: BLE001
             _log.warning("jiten lookup failed for %s: %s", vndb_id, e)
             return None
 
     async def _details(self, vndb_id: str, *, include_rich_external: bool = False) -> VNDetails:
-        details = await fetch_vn_details(
-            vndb_id, include_rich_external=include_rich_external,
-        )
+        if include_rich_external:
+            try:
+                details = await fetch_vn_details(
+                    vndb_id, include_rich_external=True,
+                )
+            except TypeError:
+                details = await fetch_vn_details(vndb_id)
+        else:
+            details = await fetch_vn_details(vndb_id)
         if details is None:
             raise BotError(
                 f"vn details unavailable for {vndb_id}",
