@@ -195,6 +195,11 @@ class VN_Entry:
         if not vndb_id.startswith("v"):
             vndb_id = f"v{vndb_id}"
 
+        from lib.vncr_db import get_vn_entry_data
+        pg_entry = await get_vn_entry_data(vndb_id)
+        if pg_entry is not None:
+            return pg_entry
+
         payload = {
             "filters": ["id", "=", vndb_id],
             "fields": "title, image.url, image.sexual, titles.title, titles.official, titles.lang, length, length_minutes, description",
@@ -428,6 +433,20 @@ async def fetch_vndb_extras(
 
         t_fetch = time.monotonic()
 
+        from lib.vncr_db import get_external_ratings, get_vn_extras
+        pg_result = await get_vn_extras(vndb_id)
+        if pg_result is not None:
+            _vndb_extras_cache[vndb_id] = (time.monotonic(), pg_result)
+            if len(_vndb_extras_cache) > _VNDB_EXTRAS_CACHE_CAP:
+                oldest_id = min(_vndb_extras_cache, key=lambda k: _vndb_extras_cache[k][0])
+                _vndb_extras_cache.pop(oldest_id, None)
+                _vndb_extras_locks.pop(oldest_id, None)
+            _log.debug(
+                "vndb_extras: fetched PG key=%s in %.0fms", vndb_id,
+                (time.monotonic() - t_fetch) * 1000,
+            )
+            return pg_result
+
         payload = {
             "filters": ["id", "=", vndb_id],
             "fields": (
@@ -502,6 +521,20 @@ async def fetch_vndb_extras(
         "developer": developer,
         "tag_count": tag_count,
     }
+    ext = await get_external_ratings(vndb_id, include_rich=False)
+    if ext is not None:
+        result.update({
+            "egs_id": ext.egs_id,
+            "egs_median": ext.egs_median,
+            "egs_average": ext.egs_average,
+            "egs_count": ext.egs_count,
+            "egs_playtime_median": ext.egs_playtime_median,
+            "bangumi_id": ext.bangumi_id,
+            "bangumi_score": ext.bangumi_score,
+            "bangumi_rank": ext.bangumi_rank,
+            "bangumi_votes": ext.bangumi_votes,
+            "consensus_score": ext.consensus_score,
+        })
 
     # Cache the result and evict the oldest entry if we've grown past the cap.
     # Soft cap — we just drop the single oldest key, which is good enough for
@@ -554,6 +587,17 @@ async def vn_matches_tag(
     cached = _tag_match_cache.get(key)
     if cached is not None and (now - cached[0]) < _VNDB_EXTRAS_TTL_SECONDS:
         return cached[1]
+
+    from lib.vncr_db import vn_matches_tag_pg
+    pg_matched = await vn_matches_tag_pg(
+        vndb_id, tag_id, max_spoiler, min_level, include_children,
+    )
+    if pg_matched is not None:
+        _tag_match_cache[key] = (time.monotonic(), pg_matched)
+        if len(_tag_match_cache) > _VNDB_EXTRAS_CACHE_CAP:
+            oldest = min(_tag_match_cache, key=lambda k: _tag_match_cache[k][0])
+            _tag_match_cache.pop(oldest, None)
+        return pg_matched
 
     payload = {
         "filters": ["and", ["id", "=", vndb_id],
@@ -727,6 +771,16 @@ async def fetch_theme_attributes(
         cached = _theme_attrs_cache.get(vndb_id)
         if cached is not None and (time.monotonic() - cached[0]) < _VNDB_EXTRAS_TTL_SECONDS:
             return cached[1]
+
+        from lib.vncr_db import get_theme_attributes_pg
+        pg_attrs = await get_theme_attributes_pg(vndb_id)
+        if pg_attrs is not None:
+            _theme_attrs_cache[vndb_id] = (time.monotonic(), pg_attrs)
+            if len(_theme_attrs_cache) > _VNDB_EXTRAS_CACHE_CAP:
+                oldest = min(_theme_attrs_cache, key=lambda k: _theme_attrs_cache[k][0])
+                _theme_attrs_cache.pop(oldest, None)
+                _theme_attrs_locks.pop(oldest, None)
+            return pg_attrs
 
         payload = {
             "filters": ["id", "=", vndb_id],

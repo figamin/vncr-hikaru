@@ -93,7 +93,7 @@ class VNDBClient:
             return []
 
     async def search_tags(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
-        """Search VNDB tags (the /kana/tag endpoint) for the dashboard picker.
+        """Search VNDB tags (PG first, falling back to /kana/tag).
 
         Drops tags VNDB marks unsearchable. Ordinary searches surface grouping
         nodes like "Theme" and "Story", and the `tag` VN filter matches nothing
@@ -103,6 +103,10 @@ class VNDBClient:
         if not query:
             return []
         limit = max(1, min(limit, 25))
+        from lib.vncr_db import search_tags_pg
+        pg_results = await search_tags_pg(query, limit=limit)
+        if pg_results is not None:
+            return pg_results
         payload = {
             "filters": ["search", "=", query],
             "fields": "id,name,category,searchable",
@@ -116,11 +120,15 @@ class VNDBClient:
             return []
 
     async def search_producers(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
-        """Search VNDB producers (the /kana/producer endpoint)."""
+        """Search VNDB producers (PG first, falling back to /kana/producer)."""
         query = (query or "").strip()
         if not query:
             return []
         limit = max(1, min(limit, 25))
+        from lib.vncr_db import search_producers_pg
+        pg_results = await search_producers_pg(query, limit=limit)
+        if pg_results is not None:
+            return pg_results
         payload = {
             "filters": ["search", "=", query],
             "fields": "id,name,original",
@@ -165,8 +173,13 @@ def normalize_vn_titles(vn: Dict[str, Any]) -> Dict[str, Optional[str]]:
 
 
 async def search_visual_novel(query: str, limit: int = 25) -> List[Dict[str, Any]]:
-    """Search VNDB for visual novels and normalize the response."""
+    """Search VNDB for visual novels (PostgreSQL first, falling back to HTTP API)."""
     try:
+        from lib.vncr_db import search_vns_pg
+        pg_results = await search_vns_pg(query, limit=limit)
+        if pg_results is not None:
+            return pg_results
+
         client = VNDBClient()
         async with client as api:
             raw_results = await api.search_vns(query, limit=limit)

@@ -11,6 +11,7 @@ from lib.autocomplete import HELP_JSON_PATH
 from lib.bot import VNClubBot
 from lib.vndb_api import from_vndb_id, VN_Entry
 from lib.jiten_client import JitenClient, JitenInfo
+from lib.vncr_db import get_external_ratings
 from lib.pagination import BasePaginationView, GenericPaginationView, PAGE_ROWS
 from lib.utils import (
     link_label,
@@ -59,7 +60,9 @@ from math import ceil
 _log = logging.getLogger(__name__)
 
 
-async def _cache_jiten_character_count(bot: VNClubBot, vndb_id: str) -> Optional[JitenInfo]:
+async def _cache_jiten_character_count(
+    bot: VNClubBot, vndb_id: str, *, need_cover: bool = False,
+) -> Optional[JitenInfo]:
     """Background task: look up jiten character_count for ``vndb_id`` and
     persist it onto ``vndb_cache.character_count`` for future /club_stats
     aggregations. No-op when jiten doesn't have the VN or anything errors;
@@ -71,7 +74,7 @@ async def _cache_jiten_character_count(bot: VNClubBot, vndb_id: str) -> Optional
     """
     try:
         async with JitenClient() as jiten:
-            data = await jiten.get_by_vndb_id(vndb_id)
+            data = await jiten.get_by_vndb_id(vndb_id, need_cover=need_cover)
         if data and data.character_count and data.character_count > 0:
             await VN_Entry.set_cached_character_count(
                 bot, vndb_id, data.character_count
@@ -746,7 +749,7 @@ class _NextSeasonServerStandingsButton(discord.ui.Button):
 
 
 class UndoLogView(discord.ui.View):
-    """View with Undo button + VNDB / jiten.moe link buttons for VN completion embed."""
+    """View with Undo button + VNDB / jiten.moe / EGS / Bangumi link buttons for VN completion embed."""
 
     def __init__(
         self,
@@ -755,6 +758,8 @@ class UndoLogView(discord.ui.View):
         vndb_url: str,
         bot: VNClubBot,
         jiten_deck_id: Optional[int] = None,
+        egs_id: Optional[int] = None,
+        bangumi_id: Optional[int] = None,
     ):
         super().__init__(timeout=DEFAULT_TIMEOUT)  # 5 minute timeout
         self.log_id = log_id
@@ -772,6 +777,18 @@ class UndoLogView(discord.ui.View):
                 label="jiten.moe",
                 style=discord.ButtonStyle.link,
                 url=f"https://jiten.moe/decks/media/{jiten_deck_id}/detail",
+            ))
+        if egs_id:
+            self.add_item(discord.ui.Button(
+                label="EroGamescape",
+                style=discord.ButtonStyle.link,
+                url=f"https://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/game.php?game={egs_id}",
+            ))
+        if bangumi_id:
+            self.add_item(discord.ui.Button(
+                label="Bangumi",
+                style=discord.ButtonStyle.link,
+                url=f"https://bgm.tv/subject/{bangumi_id}",
             ))
 
     @discord.ui.button(label="Undo log", style=discord.ButtonStyle.danger)
@@ -1050,7 +1067,9 @@ class VNUserCommands(commands.Cog):
             jiten_info = None
             try:
                 jiten_info = await asyncio.wait_for(
-                    _cache_jiten_character_count(self.bot, vndb_id),
+                    _cache_jiten_character_count(
+                        self.bot, vndb_id, need_cover=bool(vn_info.thumbnail_is_nsfw),
+                    ),
                     timeout=3.0,
                 )
             except asyncio.TimeoutError:
@@ -1058,10 +1077,18 @@ class VNUserCommands(commands.Cog):
                 # populated eventually, even though this /finish won't see
                 # the resulting badges.
                 asyncio.create_task(
-                    _cache_jiten_character_count(self.bot, vndb_id),
+                    _cache_jiten_character_count(
+                        self.bot, vndb_id, need_cover=bool(vn_info.thumbnail_is_nsfw),
+                    ),
                     name=f"jiten-char-cache-late-{vndb_id}",
                 )
             jiten_deck_id = jiten_info.deck_id if jiten_info else None
+
+            external = None
+            try:
+                external = await get_external_ratings(vndb_id)
+            except Exception as e:  # noqa: BLE001
+                _log.debug("external ratings lookup failed for %s: %s", vndb_id, e)
 
             # AFTER snapshot: set difference reveals newly-unlocked badges.
             newly_unlocked: list[str] = []
@@ -1091,11 +1118,13 @@ class VNUserCommands(commands.Cog):
                 jiten_data=jiten_info,
             )
 
-            # Create view with undo button and VNDB / jiten.moe link buttons
+            # Create view with undo button and VNDB / jiten.moe / EGS / Bangumi link buttons
             vndb_url = await vn_info.get_vndb_link()
             view = UndoLogView(
                 log_id, interaction.user.id, vndb_url, self.bot,
                 jiten_deck_id=jiten_deck_id,
+                egs_id=external.egs_id if external else None,
+                bangumi_id=external.bangumi_id if external else None,
             )
 
             # Add a celebration line to the followup when this /finish unlocks

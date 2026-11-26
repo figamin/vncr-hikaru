@@ -145,6 +145,13 @@ def parse_account_input(raw: str) -> Optional[str]:
 async def lookup_account(query: str) -> Optional[VndbAccount]:
     """Resolve a username or uid to the account VNDB knows. None if VNDB has
     no such user."""
+    from lib.vncr_db import lookup_vndb_user_pg
+    pg_hit = await lookup_vndb_user_pg(query)
+    if pg_hit is not None:
+        uid, username = pg_hit
+        if _UID_RE.match(uid):
+            return VndbAccount(uid=uid.lower(), username=username[:64])
+
     data = await _request("GET", "/user", params={"q": query})
     if not data:
         return None
@@ -332,6 +339,11 @@ def parse_ulist_entry(entry: dict) -> Optional[dict]:
 async def fetch_ulist(vndb_uid: str) -> Optional[list[dict]]:
     """All read-related public entries for a user, newest change first.
     None when VNDB reports no such user."""
+    from lib.vncr_db import fetch_vndb_ulist_pg
+    pg_rows = await fetch_vndb_ulist_pg(vndb_uid)
+    if pg_rows is not None:
+        return pg_rows
+
     filters = ["or", *[["label", "=", lab] for lab in READ_LABELS]]
     rows: list[dict] = []
     for page in range(1, MAX_PAGES + 1):

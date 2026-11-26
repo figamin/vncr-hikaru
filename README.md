@@ -38,6 +38,13 @@ AUTHORIZED_USERS=<your_user_id>
 # Optional
 DB_BACKUP_CHANNEL=0        # Channel ID for startup/scheduled DB backups (0 disables)
 LOG_FILE=hikaru_bot.log    # Log file path
+
+# VNCR PostgreSQL multi-database backend (optional; falls back to HTTP APIs if unset)
+VNCR_PG_ENABLED=true
+VNCR_PG_HOST=11.11.11.4
+VNCR_PG_PORT=5432
+VNCR_PG_USER=vnuser
+VNCR_PG_PASSWORD=your_pg_password
 ```
 
 `AUTHORIZED_USERS` is the comma-separated list of user IDs treated as bot operators. Operators grant or revoke per-guild VN-manager permissions via `/manage_managers`, and use admin commands across any server the bot is in without needing a per-guild grant of their own. Keep this list small. Usually just whoever runs the host.
@@ -141,7 +148,7 @@ The slash commands below are organized into groups. `/help` inside Discord rende
 
 **Image rendering** lives in `lib/monthly_banner.py`, `lib/profile_card.py`, and `lib/club_stats_card.py`. PIL-based, with 2x oversample plus LANCZOS downsample for anti-aliased edges. Cover fetches and renders run off the event loop via `asyncio.to_thread`.
 
-**VNDB and jiten.moe integration.** Cached per-VN in `vndb_cache`. Banner-time pulls extras (rating, votecount, year, tag set, platforms, developer, tag count) via a fresh `/vn` query. Jiten provides character count, difficulty, unique kanji, and dialogue percentage for the dense banner layout.
+**VNCR multi-database PostgreSQL integration.** When `VNCR_PG_PASSWORD` is configured, `lib/vncr_db.py` connects to the five read-only VNCR PostgreSQL databases (`vndb`, `egs`, `bangumi`, `jiten`, `vndb_stats`) via `asyncpg`, eliminating rate-limited VNDB/Jiten HTTP round-trips for search, metadata, tag evaluation, theme example queries, user list syncs, and banner rendering while enriching VN cards, pool entries, nominations, and banners with EroGamescape (median/average scores, playtime, brand, genre, spoiler-free POVs) and Bangumi (score, rank, votes, Chinese title, tags, collection counts) data. Each lookup falls back cleanly to the public VNDB/Jiten HTTP APIs if PostgreSQL is disabled, unreachable, or missing a brand-new title. Local `vndb_cache` continues to cache VNDB metadata and Jiten character counts for SQLite-backed club queries.
 
 **Rating scales.** `reading_logs.rating_scale` records the scale each rating was typed on; rows written before it existed default to 5, which is what they mean. `lib/ratings.py` owns normalization (1-100) and display.
 

@@ -99,14 +99,24 @@ class _CharCountUnavailable(Exception):
 
 
 async def _get_character_count(bot, vndb_id: str) -> Optional[int]:
-    """Cached vndb_cache.character_count, else a one-off jiten lookup (and
-    backfill the cache). Returns None when jiten genuinely has no count for the
-    VN; raises _CharCountUnavailable on a transient lookup failure."""
+    """Cached vndb_cache.character_count, else PostgreSQL jiten, else a one-off
+    jiten HTTP lookup (and backfill the cache). Returns None when jiten genuinely
+    has no count for the VN; raises _CharCountUnavailable on a transient outage."""
     row = await bot.GET_ONE(
         "SELECT character_count FROM vndb_cache WHERE vndb_id = ?", (vndb_id,)
     )
     if row and row[0] is not None:
         return int(row[0])
+
+    from lib.vncr_db import get_jiten_info_pg
+    pg_ok, pg_row = await get_jiten_info_pg(vndb_id)
+    if pg_ok:
+        if pg_row and pg_row.get("character_count"):
+            cnt = int(pg_row["character_count"])
+            await VN_Entry.set_cached_character_count(bot, vndb_id, cnt)
+            return cnt
+        return None
+
     try:
         async with JitenClient() as jiten:
             info = await jiten.get_by_vndb_id(vndb_id)

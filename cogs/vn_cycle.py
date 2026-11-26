@@ -76,6 +76,7 @@ from lib.utils import (
 )
 from lib.theme_service import gather_theme_attributes, load_period_theme
 from lib.themes import all_unverified, evaluate_theme
+from lib.vncr_db import get_external_ratings
 from lib.vndb_api import from_vndb_id
 from lib.autocomplete import vn_autocomplete, month_picker_future_autocomplete
 from cogs.username_fetcher import cache_user
@@ -4125,18 +4126,29 @@ class VNCycleCog(commands.Cog):
             jiten_data = None
             try:
                 async with JitenClient() as jiten:
-                    jiten_data = await jiten.get_by_vndb_id(vndb_id)
+                    jiten_data = await jiten.get_by_vndb_id(
+                        vndb_id, need_cover=bool(vn_info.thumbnail_is_nsfw),
+                    )
             except Exception as e:  # noqa: BLE001
                 _log.warning("jiten lookup failed for nominee %s: %s", vndb_id, e)
+
+            external = None
+            try:
+                external = await get_external_ratings(vndb_id)
+            except Exception as e:  # noqa: BLE001
+                _log.debug("external ratings lookup failed for nominee %s: %s", vndb_id, e)
 
             embed = await EmbedBuilder.create_nominee_card_embed(
                 vn_info,
                 jiten_data=jiten_data,
                 footer_phase="nominations",
                 nominator=interaction.user,
+                external_ratings=external,
             )
             view = build_vn_links_view(
                 vndb_id, jiten_data.deck_id if jiten_data else None,
+                egs_id=external.egs_id if external else None,
+                bangumi_id=external.bangumi_id if external else None,
             )
             if update_mode:
                 content = style.ok(

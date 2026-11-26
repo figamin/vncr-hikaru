@@ -53,6 +53,7 @@ from lib.monthly_banner import month_label_for
 from lib.pillow_helpers import fetch_image_bytes_capped
 from lib.theme_card import MAX_EXAMPLES, render_theme_card
 from lib.theme_service import load_period_theme
+from lib.vncr_db import search_theme_examples_pg
 from lib.vndb_api import search_vns
 from lib.vndb_search import VNDBClient
 from lib.visibility import PUBLIC_OPTION_HELP, defer_reply
@@ -220,32 +221,36 @@ class ThemeCog(commands.Cog):
     async def _theme_examples(self, rules: dict):
         """(examples, caveat) for the card's title strip.
 
-        Every failure here is non-fatal: a theme with no VNDB-answerable rule,
-        an outage, or a cover that won't download all just mean fewer pictures,
-        never a failed command.
+        Uses the local VNCR PostgreSQL cluster first (which can evaluate all
+        rules including jiten character_count in one query, leaving caveat=None).
+        Falls back to the VNDB HTTP API when PG is unavailable or disabled.
         """
-        filt, unexpressible = vndb_filter(rules)
-        # The cover rule is applied below rather than by VNDB, so it is not a
-        # caveat; anything else in the list genuinely went unchecked.
-        unapplied = [u for u in unexpressible if u != "cover rating"]
         caveat = None
-        if unapplied:
-            caveat = (f"{', '.join(unapplied).capitalize()} can't be checked against "
-                      "VNDB, so it isn't applied to these examples.")
-        if filt is None:
-            return [], caveat
+        results = await search_theme_examples_pg(
+            rules, limit=MAX_EXAMPLES, exclude_nsfw_covers=True,
+        )
+        if results is None:
+            filt, unexpressible = vndb_filter(rules)
+            # The cover rule is applied below rather than by VNDB, so it is not a
+            # caveat; anything else in the list genuinely went unchecked.
+            unapplied = [u for u in unexpressible if u != "cover rating"]
+            if unapplied:
+                caveat = (f"{', '.join(unapplied).capitalize()} can't be checked against "
+                          "VNDB, so it isn't applied to these examples.")
+            if filt is None:
+                return [], caveat
 
-        # Shown titles must fit the theme openly. A VN that qualifies only
-        # through a spoiler-flagged tag is still nominatable, but putting its
-        # cover under the theme's name gives the twist away to everyone who
-        # reads the card. The link buttons lead to the unabridged list.
-        # NSFW covers are dropped outright rather than blurred, whatever the
-        # theme's own cover rule says. This is an announcement showing six
-        # titles out of hundreds, so losing a few costs nothing, and a blurred
-        # panel tells a reader less than the title it sits under.
-        shown_filt, _ = vndb_filter(rules, spoiler_free_matches=True)
-        results, _ = await search_vns(
-            shown_filt, limit=MAX_EXAMPLES, exclude_nsfw_covers=True)
+            # Shown titles must fit the theme openly. A VN that qualifies only
+            # through a spoiler-flagged tag is still nominatable, but putting its
+            # cover under the theme's name gives the twist away to everyone who
+            # reads the card. The link buttons lead to the unabridged list.
+            # NSFW covers are dropped outright rather than blurred, whatever the
+            # theme's own cover rule says. This is an announcement showing six
+            # titles out of hundreds, so losing a few costs nothing, and a blurred
+            # panel tells a reader less than the title it sits under.
+            shown_filt, _ = vndb_filter(rules, spoiler_free_matches=True)
+            results, _ = await search_vns(
+                shown_filt, limit=MAX_EXAMPLES, exclude_nsfw_covers=True)
         if not results:
             return [], caveat
 

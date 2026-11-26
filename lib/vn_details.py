@@ -19,6 +19,12 @@ from typing import Optional
 import aiohttp
 
 from lib.vndb_api import API_URL, COVER_BLUR_THRESHOLD, _PLATFORM_LABELS
+from lib.vncr_db import (
+    ExternalRatings,
+    get_external_ratings,
+    get_vn_details as get_vn_details_pg,
+    is_configured as pg_is_configured,
+)
 
 _log = logging.getLogger(__name__)
 
@@ -64,6 +70,7 @@ class VNDetails:
     tags: list[dict] = field(default_factory=list)
     relations: list[dict] = field(default_factory=list)
     extlinks: list[dict] = field(default_factory=list)
+    external_ratings: Optional[ExternalRatings] = None
 
     @property
     def display_title(self) -> str:
@@ -137,39 +144,62 @@ def safe_tags(details: VNDetails, limit: int) -> list[str]:
     return [t["name"] for t in tags[:limit]]
 
 
-async def fetch_vn_details(vndb_id: str) -> Optional[VNDetails]:
-    """The VN's details, from cache or VNDB. None if VNDB has no such VN or
-    cannot be reached."""
+async def fetch_vn_details(
+    vndb_id: str,
+    *,
+    include_rich_external: bool = False,
+) -> Optional[VNDetails]:
+    """The VN's details, from cache, VNCR PostgreSQL, or VNDB HTTP API."""
     if not vndb_id.startswith("v"):
         vndb_id = f"v{vndb_id}"
+
+    def _cache_satisfies(entry: VNDetails) -> bool:
+        if not include_rich_external or not pg_is_configured():
+            return True
+        return entry.external_ratings is not None and entry.external_ratings.is_rich
+
     cached = _cache.get(vndb_id)
-    if cached and time.monotonic() - cached[0] < _TTL_SECONDS:
+    if cached and (time.monotonic() - cached[0]) < _TTL_SECONDS and _cache_satisfies(cached[1]):
         return cached[1]
     lock = _locks.setdefault(vndb_id, asyncio.Lock())
     async with lock:
         cached = _cache.get(vndb_id)
-        if cached and time.monotonic() - cached[0] < _TTL_SECONDS:
+        if cached and (time.monotonic() - cached[0]) < _TTL_SECONDS and _cache_satisfies(cached[1]):
             return cached[1]
-        payload = {"filters": ["id", "=", vndb_id], "fields": FIELDS}
-        data = None
-        for attempt in (1, 2):
+
+        pg_data = await get_vn_details_pg(
+            vndb_id, include_rich_external=include_rich_external,
+        )
+        if pg_data is not None:
+            details = VNDetails(**pg_data)
+        else:
+            payload = {"filters": ["id", "=", vndb_id], "fields": FIELDS}
+            data = None
+            for attempt in (1, 2):
+                try:
+                    timeout = aiohttp.ClientTimeout(total=10 * attempt, connect=5 * attempt)
+                    async with aiohttp.ClientSession(timeout=timeout) as session:
+                        async with session.post(API_URL, json=payload) as resp:
+                            if resp.status != 200:
+                                _log.warning("vn details %s for %s", resp.status, vndb_id)
+                                return None
+                            data = await resp.json()
+                    break
+                except Exception as e:  # noqa: BLE001
+                    if attempt == 2:
+                        _log.warning("vn details fetch failed for %s: %s", vndb_id, e)
+                        return None
+            results = (data or {}).get("results") or []
+            details = parse_details(results[0]) if results else None
+            if details is None:
+                return None
             try:
-                timeout = aiohttp.ClientTimeout(total=10 * attempt, connect=5 * attempt)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.post(API_URL, json=payload) as resp:
-                        if resp.status != 200:
-                            _log.warning("vn details %s for %s", resp.status, vndb_id)
-                            return None
-                        data = await resp.json()
-                break
+                details.external_ratings = await get_external_ratings(
+                    vndb_id, include_rich=include_rich_external,
+                )
             except Exception as e:  # noqa: BLE001
-                if attempt == 2:
-                    _log.warning("vn details fetch failed for %s: %s", vndb_id, e)
-                    return None
-        results = (data or {}).get("results") or []
-        details = parse_details(results[0]) if results else None
-        if details is None:
-            return None
+                _log.debug("external ratings lookup failed for %s: %s", vndb_id, e)
+
         _cache[vndb_id] = (time.monotonic(), details)
         if len(_cache) > _CACHE_CAP:
             oldest = min(_cache, key=lambda k: _cache[k][0])

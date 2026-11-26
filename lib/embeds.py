@@ -24,8 +24,14 @@ _log = logging.getLogger(__name__)
 MAX_THEME_LINK_BUTTONS = 5
 
 
-def build_vn_links_view(vndb_id: str, jiten_deck_id: Optional[int]) -> discord.ui.View:
-    """VNDB + jiten.moe link buttons for any single-VN embed/banner."""
+def build_vn_links_view(
+    vndb_id: str,
+    jiten_deck_id: Optional[int],
+    *,
+    egs_id: Optional[int] = None,
+    bangumi_id: Optional[int] = None,
+) -> discord.ui.View:
+    """VNDB + jiten.moe + EroGamescape + Bangumi link buttons for a VN embed/banner."""
     view = discord.ui.View(timeout=None)
     view.add_item(discord.ui.Button(
         label="VNDB",
@@ -38,7 +44,37 @@ def build_vn_links_view(vndb_id: str, jiten_deck_id: Optional[int]) -> discord.u
             style=discord.ButtonStyle.link,
             url=f"https://jiten.moe/decks/media/{jiten_deck_id}/detail",
         ))
+    if egs_id:
+        view.add_item(discord.ui.Button(
+            label="EroGamescape",
+            style=discord.ButtonStyle.link,
+            url=f"https://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/game.php?game={egs_id}",
+        ))
+    if bangumi_id:
+        view.add_item(discord.ui.Button(
+            label="Bangumi",
+            style=discord.ButtonStyle.link,
+            url=f"https://bgm.tv/subject/{bangumi_id}",
+        ))
     return view
+
+
+def format_external_scores_compact(external_ratings) -> Optional[str]:
+    """Compact cross-site rating line for EroGamescape and Bangumi."""
+    if external_ratings is None:
+        return None
+    parts: list[str] = []
+    egs_median = getattr(external_ratings, "egs_median", None)
+    egs_count = getattr(external_ratings, "egs_count", None)
+    if egs_median is not None and egs_median > 0:
+        cnt = f" ({egs_count:,})" if egs_count else ""
+        parts.append(f"EGS **{egs_median}**{cnt}")
+    bgm_score = getattr(external_ratings, "bangumi_score", None)
+    bgm_votes = getattr(external_ratings, "bangumi_votes", None)
+    if bgm_score is not None and bgm_score > 0:
+        cnt = f" ({bgm_votes:,})" if bgm_votes else ""
+        parts.append(f"BGM **{bgm_score:.1f}**{cnt}")
+    return " · ".join(parts) if parts else None
 
 
 def build_theme_links_view(rules: dict) -> Optional[discord.ui.View]:
@@ -136,11 +172,12 @@ class EmbedBuilder:
         vote_count: Optional[int] = None,
         footer_phase: Optional[str] = None,
         nominator: Optional[discord.User] = None,
+        external_ratings=None,
     ) -> discord.Embed:
         """
         Card embed for a single nomination, used during the nomination and
         voting phases. Reuses VN_Entry fields and optionally enriches with
-        jiten char count when present.
+        jiten char count and external ratings when present.
 
         footer_phase: 'nominations' | 'voting' | None; drives footer text.
         vote_count:  if not None, an inline "Votes" field is added (voting phase).
@@ -162,6 +199,7 @@ class EmbedBuilder:
         if not cover_is_nsfw and cover_url:
             embed.set_image(url=cover_url)
 
+        egs_playtime = getattr(external_ratings, "egs_playtime_median", None) if external_ratings else None
         if vn_info.length_minutes:
             hours = max(1, round(vn_info.length_minutes / 60))
             length_text = f"~{hours} h"
@@ -170,6 +208,8 @@ class EmbedBuilder:
             # minute count is available. Reuse the banner's tier helper
             # so embed and banner stay consistent.
             length_text = format_length_tier(vn_info.length_rating) or str(vn_info.length_rating)
+        elif egs_playtime:
+            length_text = f"~{egs_playtime} h (EGS)"
         else:
             length_text = "Unknown"
         embed.add_field(name="Length", value=length_text, inline=True)
@@ -180,6 +220,10 @@ class EmbedBuilder:
 
         if vote_count is not None:
             embed.add_field(name="Votes", value=f"{vote_count:,}", inline=True)
+
+        ext_scores = format_external_scores_compact(external_ratings)
+        if ext_scores:
+            embed.add_field(name="Scores", value=ext_scores, inline=True)
 
         description = await vn_info.get_normalized_description(max_length=400)
         if description and description != "No description available.":
@@ -202,6 +246,7 @@ class EmbedBuilder:
         color: discord.Color = style.ACCENT,
         pool_id: Optional[int] = None,
         jiten_data=None,
+        external_ratings=None,
     ) -> discord.Embed:
         """
         Create embed for VN information display.
@@ -236,6 +281,10 @@ class EmbedBuilder:
         embed.add_field(name="End month", value=style.month_short(end_month), inline=True)
         embed.add_field(name="Points as a pick", value=f"{points:,}", inline=True)
         embed.add_field(name="Points otherwise", value=f"{points_not_monthly:,}", inline=True)
+
+        ext_scores = format_external_scores_compact(external_ratings)
+        if ext_scores:
+            embed.add_field(name="External scores", value=ext_scores, inline=True)
 
         description = await vn_info.get_normalized_description()
         embed.add_field(name="Description", value=description, inline=False)

@@ -102,9 +102,9 @@
     {
       "name": "/vndb",
       "category": "vndb",
-      "short_description": "A VN's page: details, VNDB score, and who read it in this server.",
+      "short_description": "A VN's page: details, VNDB/EGS/Bangumi scores, and who read it in this server.",
       "usage": "/vndb title:<VN_title>",
-      "description": "A short card for a VN: title, developer, release year, length, a short description, the VNDB score, VN Club readers and average across all servers, and this server's readers, average and most recent reader. Buttons open VNDB, jiten.moe, the ⭐ Ratings list and ℹ️ Full info (the full description, release date, length, tags, platforms, related VNs, links and jiten.moe stats). Ratings and Full info open privately for whoever presses them.",
+      "description": "A short card for a VN: title, developer, release year, length, a short description, scores from VNDB, EroGamescape, and Bangumi (with a cross-site consensus score), VN Club readers and average across all servers, and this server's readers, average and most recent reader. Buttons open VNDB, jiten.moe, EroGamescape, Bangumi, the ⭐ Ratings list and ℹ️ Full info (the full description, release date, length, tags, platforms, EroGamescape POVs & playtime, Bangumi tags & stats, related VNs, links and jiten.moe stats). Ratings and Full info open privately for whoever presses them.",
       "parameters": "• `title`: The VN (autocomplete)",
       "example": "/vndb title:Muramasa"
     },
@@ -158,7 +158,7 @@
       "category": "picks",
       "short_description": "Show full detail for a pool entry by ID.",
       "usage": "/pool_entry id:<int>",
-      "description": "Full detail for one pool entry: cover, description, status, period, points, the vote it came from, who nominated it, and recent completions in this server. Works for picks, open nominations, and vote winners and losers alike. The `id` autocomplete lists this server's entries.",
+      "description": "Full detail for one pool entry: cover, description, status, period, points, VNDB/EroGamescape/Bangumi scores, the vote it came from, who nominated it, and recent completions in this server. Works for picks, open nominations, and vote winners and losers alike. The `id` autocomplete lists this server's entries.",
       "parameters": "• `id`: The pool entry ID (autocomplete suggests entries from this server).",
       "example": "/pool_entry id:5"
     },
@@ -167,7 +167,7 @@
       "category": "picks",
       "short_description": "Banner card for this server's current monthly VNs.",
       "usage": "/monthly [embed:<true|false>]",
-      "description": "Post a banner for this server's current monthly VNs. Seasonal picks have their own banner, see `/seasonal`. The banner shows the cover, title, length, character count, difficulty, VNDB score, unique kanji, dialogue share and characters per day over the month, with VNDB and jiten.moe buttons. Pass `embed:true` for a text version instead.",
+      "description": "Post a banner for this server's current monthly VNs. Seasonal picks have their own banner, see `/seasonal`. The banner shows the cover, title, length, character count, difficulty, VNDB/EGS/Bangumi scores, unique kanji, dialogue share and characters per day over the month, with VNDB, jiten.moe, EroGamescape, and Bangumi buttons. Pass `embed:true` for a text version instead.",
       "parameters": "• `embed`: Optional - Send a text version instead of the banner image (default: false)",
       "example": "/monthly embed:true"
     },
@@ -176,7 +176,7 @@
       "category": "picks",
       "short_description": "Banner card for this server's current seasonal VNs.",
       "usage": "/seasonal [embed:<true|false>]",
-      "description": "Post a banner for this server's current seasonal VNs. Same layout as /monthly, labelled with the season, and characters per day spread over the three months. VNDB and jiten.moe buttons included. Pass `embed:true` for a text version instead.",
+      "description": "Post a banner for this server's current seasonal VNs. Same layout as /monthly, labelled with the season, and characters per day spread over the three months. VNDB, jiten.moe, EroGamescape, and Bangumi buttons included. Pass `embed:true` for a text version instead.",
       "parameters": "• `embed`: Optional - Send a text version instead of the banner image (default: false)",
       "example": "/seasonal"
     },
@@ -185,7 +185,7 @@
       "category": "picks",
       "short_description": "Composite image: seasonal banner on top + each month's monthly picks.",
       "usage": "/season_overview [season:<season>] [year:<YYYY>]",
-      "description": "One image for a whole season: the seasonal VN banner on top, and below it each month's monthly VNs. Defaults to the current season; pass `season` (and `year`) for another. Without a seasonal pick for the period, the reply is text. VNDB and jiten.moe buttons are included for the seasonal pick.",
+      "description": "One image for a whole season: the seasonal VN banner on top, and below it each month's monthly VNs. Defaults to the current season; pass `season` (and `year`) for another. Without a seasonal pick for the period, the reply is text. VNDB, jiten.moe, EroGamescape, and Bangumi buttons are included for the seasonal pick.",
       "parameters": "• `season`: Optional - Winter / Spring / Summer / Fall. Defaults to the current season.\n• `year`: Optional - Year for the season. Defaults to the current calendar year. Requires `season` to be set.",
       "example": "/season_overview season:Spring year:2026"
     },
@@ -194,7 +194,7 @@
       "category": "picks",
       "short_description": "Show the nomination theme for an upcoming month or season.",
       "usage": "/theme [status:<monthly|seasonal>] [target_month:<YYYY-MM>]",
-      "description": "Show the nomination theme in force for a period, as a card listing every rule it applies plus real VNDB titles that satisfy it. Defaults to the period /nominate targets (next month), so running it bare tells you what to nominate for next. Use `status:seasonal` for the seasonal lane and `target_month` to look further ahead. Says so plainly when a period has no theme. The example titles come from a live VNDB search built from the same rules the gate enforces, so anything shown would be accepted; rules VNDB can't search on (character count) are called out on the card.",
+      "description": "Show the nomination theme in force for a period, as a card listing every rule it applies plus real VN titles that satisfy it. Defaults to the period /nominate targets (next month), so running it bare tells you what to nominate for next. Use `status:seasonal` for the seasonal lane and `target_month` to look further ahead. Says so plainly when a period has no theme. The example titles are queried against the VNCR databases (or VNDB as a fallback) using the same rules the gate enforces, including character count when connected.",
       "parameters": "• `status`: Optional - Which nomination lane, `monthly` (default) or `seasonal`.\n• `target_month`: Optional - YYYY-MM period. Defaults to the period /nominate targets.",
       "example": "/theme target_month:2026-09"
     },

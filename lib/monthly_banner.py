@@ -317,6 +317,12 @@ class MonthlyBannerGenerator:
         developer: Optional[str] = None,
         tag_count: Optional[int] = None,
         render_cover: bool = True,
+        egs_median: Optional[int] = None,
+        egs_count: Optional[int] = None,
+        egs_playtime_median: Optional[int] = None,
+        bangumi_score: Optional[float] = None,
+        bangumi_votes: Optional[int] = None,
+        bangumi_rank: Optional[int] = None,
     ) -> io.BytesIO:
         # The cover fetch is the only async work in the render path. Pre-fetch
         # it here, then push the heavy synchronous PIL render onto a worker
@@ -343,6 +349,12 @@ class MonthlyBannerGenerator:
                 developer=developer,
                 tag_count=tag_count,
                 render_cover=render_cover,
+                egs_median=egs_median,
+                egs_count=egs_count,
+                egs_playtime_median=egs_playtime_median,
+                bangumi_score=bangumi_score,
+                bangumi_votes=bangumi_votes,
+                bangumi_rank=bangumi_rank,
             )
         except Exception:
             logger.exception(
@@ -382,6 +394,12 @@ class MonthlyBannerGenerator:
         developer: Optional[str] = None,
         tag_count: Optional[int] = None,
         render_cover: bool = True,
+        egs_median: Optional[int] = None,
+        egs_count: Optional[int] = None,
+        egs_playtime_median: Optional[int] = None,
+        bangumi_score: Optional[float] = None,
+        bangumi_votes: Optional[int] = None,
+        bangumi_rank: Optional[int] = None,
     ) -> io.BytesIO:
         S = self.SCALE
         # When the cover is hidden the text block reclaims its column: it
@@ -470,7 +488,14 @@ class MonthlyBannerGenerator:
         font_attr = _load_japanese_font(11 * S)
         eb_ascent, eb_descent = font_eyebrow.getmetrics()
         eyebrow_baseline = bar_center_y + (eb_ascent - eb_descent) // 2
-        attr_text = "Data: VNDB · jiten.moe"
+        sources = ["VNDB"]
+        if egs_median is not None and egs_median > 0:
+            sources.append("EGS")
+        if bangumi_score is not None and bangumi_score > 0:
+            sources.append("Bangumi")
+        if total_chars is not None:
+            sources.append("jiten.moe")
+        attr_text = "Data: " + " · ".join(sources)
         draw.text((self.TEXT_RIGHT, eyebrow_baseline),
                   attr_text, fill=self.INK_TERTIARY, font=font_attr, anchor="rs")
 
@@ -539,15 +564,19 @@ class MonthlyBannerGenerator:
 
         if total_chars is None:
             # No jiten data → 2×3 grid mirroring the jiten layout's row
-            # count, populated entirely from VNDB so the panel doesn't
-            # read as half-empty:
+            # count, populated from VNDB + EGS/Bangumi when available:
             #   LENGTH · VNDB SCORE
             #   READ TIME · PLATFORMS
-            #   DEVELOPER · TAGS
-            # YEAR is excluded (already shown next to the title).
-            # ORIGINAL LANGUAGE is excluded (the audience is Japanese
-            # learners — value would be "Japanese" on nearly every card).
+            #   DEVELOPER · EGS/BANGUMI (or TAGS when neither exists)
             read_time = _format_read_time_hours(length_minutes)
+            if read_time is None and egs_playtime_median and egs_playtime_median > 0:
+                read_time = f"~{egs_playtime_median} hr"
+            ext_label, ext_val = self._format_external_cell(
+                egs_median, egs_count, bangumi_score, bangumi_votes,
+            )
+            if ext_label is None:
+                ext_label = "TAGS"
+                ext_val = str(tag_count) if tag_count else "—"
             left_rows = [
                 ("LENGTH", length_tier or "—"),
                 ("READ TIME", read_time or "—"),
@@ -560,13 +589,18 @@ class MonthlyBannerGenerator:
                 ("PLATFORMS", self._truncate_to_width(
                     draw, platforms or "—", font_stat_value, col_w,
                 )),
-                ("TAGS", str(tag_count) if tag_count else "—"),
+                (ext_label, self._truncate_to_width(
+                    draw, ext_val, font_stat_value, col_w,
+                )),
             ]
             self._draw_stat_column(draw, col1_x, panel[1] + pad_y, row_h,
                                    left_rows, font_stat_label, font_stat_value)
             self._draw_stat_column(draw, col2_x, panel[1] + pad_y, row_h,
                                    right_rows, font_stat_label, font_stat_value)
         else:
+            score_label, score_val = self._format_scores_cell(
+                vndb_rating, vndb_votecount, egs_median, bangumi_score,
+            )
             left_rows = [
                 ("LENGTH", length_tier or "Unknown"),
                 ("TOTAL CHARACTERS", f"{total_chars:,}"),
@@ -574,7 +608,9 @@ class MonthlyBannerGenerator:
                  f"{difficulty:.2f} / 5" if difficulty and difficulty > 0 else "—"),
             ]
             right_rows = [
-                ("VNDB SCORE", self._format_vndb_score(vndb_rating, vndb_votecount)),
+                (score_label, self._truncate_to_width(
+                    draw, score_val, font_stat_value, col_w,
+                )),
                 ("UNIQUE KANJI", f"{unique_kanji:,}" if unique_kanji else "—"),
                 ("DIALOGUE",
                  f"{dialogue_pct:.0f}%" if dialogue_pct and dialogue_pct > 0 else "—"),
@@ -682,6 +718,51 @@ class MonthlyBannerGenerator:
             return "—"
         votes_str = f"  ({_format_compact_count(votes)} votes)" if votes else ""
         return f"{rating:.0f}{votes_str}"
+
+    def _format_scores_cell(
+        self,
+        vndb_rating: Optional[float],
+        vndb_votecount: Optional[int],
+        egs_median: Optional[int],
+        bangumi_score: Optional[float],
+    ) -> tuple[str, str]:
+        has_egs = egs_median is not None and egs_median > 0
+        has_bgm = bangumi_score is not None and bangumi_score > 0
+        if not has_egs and not has_bgm:
+            return "VNDB SCORE", self._format_vndb_score(vndb_rating, vndb_votecount)
+        labels: list[str] = []
+        vals: list[str] = []
+        if vndb_rating is not None and vndb_rating > 0:
+            labels.append("VNDB")
+            vals.append(f"{vndb_rating:.0f}")
+        if has_egs:
+            labels.append("EGS")
+            vals.append(f"{egs_median}")
+        if has_bgm:
+            labels.append("BGM")
+            vals.append(f"{bangumi_score:.1f}")
+        return " · ".join(labels), " · ".join(vals)
+
+    def _format_external_cell(
+        self,
+        egs_median: Optional[int],
+        egs_count: Optional[int],
+        bangumi_score: Optional[float],
+        bangumi_votes: Optional[int],
+    ) -> tuple[Optional[str], str]:
+        has_egs = egs_median is not None and egs_median > 0
+        has_bgm = bangumi_score is not None and bangumi_score > 0
+        if not has_egs and not has_bgm:
+            return None, "—"
+        if has_egs and has_bgm:
+            egs_part = f"{egs_median}" + (f" ({_format_compact_count(egs_count)})" if egs_count else "")
+            bgm_part = f"{bangumi_score:.1f}" + (f" ({_format_compact_count(bangumi_votes)})" if bangumi_votes else "")
+            return "EGS · BANGUMI", f"{egs_part} · {bgm_part}"
+        if has_egs:
+            votes_str = f"  ({_format_compact_count(egs_count)} votes)" if egs_count else ""
+            return "EROGAMESCAPE", f"{egs_median}{votes_str}"
+        votes_str = f"  ({_format_compact_count(bangumi_votes)} votes)" if bangumi_votes else ""
+        return "BANGUMI", f"{bangumi_score:.1f}{votes_str}"
 
     def _draw_stat_column(self, draw: ImageDraw.ImageDraw, x: int, y: int, row_h: int,
                           rows: list[tuple[str, str]],
@@ -907,6 +988,12 @@ async def render_banner_for_vn_entry(
         tag_count=extras.get("tag_count"),
         description=description_clean,
         render_cover=show_cover,
+        egs_median=extras.get("egs_median"),
+        egs_count=extras.get("egs_count"),
+        egs_playtime_median=extras.get("egs_playtime_median"),
+        bangumi_score=extras.get("bangumi_score"),
+        bangumi_votes=extras.get("bangumi_votes"),
+        bangumi_rank=extras.get("bangumi_rank"),
     )
 
 

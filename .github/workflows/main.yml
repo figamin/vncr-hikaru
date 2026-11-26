@@ -101,6 +101,11 @@ jobs:
       PATH_TO_DB: ${{ vars.PATH_TO_DB }}
       AUTHORIZED_USERS: ${{ vars.AUTHORIZED_USERS }}
       DB_BACKUP_CHANNEL: ${{ vars.DB_BACKUP_CHANNEL }}
+      VNCR_PG_ENABLED: ${{ vars.VNCR_PG_ENABLED }}
+      VNCR_PG_HOST: ${{ vars.VNCR_PG_HOST }}
+      VNCR_PG_PORT: ${{ vars.VNCR_PG_PORT }}
+      VNCR_PG_USER: ${{ vars.VNCR_PG_USER }}
+      VNCR_PG_PASSWORD: ${{ secrets.VNCR_PG_PASSWORD }}
 
     steps:
       - name: Checkout code
@@ -164,12 +169,17 @@ jobs:
           # value containing a literal newline is written as-is on a single
           # quoted line by printf — it can't spill onto a subsequent line
           # and forge a different KEY=VALUE entry.
-          printf 'TOKEN=%s\nCOMMAND_PREFIX=%s\nPATH_TO_DB=%s\nAUTHORIZED_USERS=%s\nDB_BACKUP_CHANNEL=%s\n' \
+          printf 'TOKEN=%s\nCOMMAND_PREFIX=%s\nPATH_TO_DB=%s\nAUTHORIZED_USERS=%s\nDB_BACKUP_CHANNEL=%s\nVNCR_PG_ENABLED=%s\nVNCR_PG_HOST=%s\nVNCR_PG_PORT=%s\nVNCR_PG_USER=%s\nVNCR_PG_PASSWORD=%s\n' \
             "${TOKEN}" \
             "${COMMAND_PREFIX}" \
             "${PATH_TO_DB}" \
             "${AUTHORIZED_USERS}" \
             "${DB_BACKUP_CHANNEL}" \
+            "${VNCR_PG_ENABLED}" \
+            "${VNCR_PG_HOST}" \
+            "${VNCR_PG_PORT}" \
+            "${VNCR_PG_USER}" \
+            "${VNCR_PG_PASSWORD}" \
             > ~/bots/hikaru/.env
 
           # Ensure log file exists

@@ -67,6 +67,23 @@ class VNClubBot(commands.Bot):
         self.tree.on_error = self.on_application_command_error
         if not self._connection_watchdog.is_running():
             self._connection_watchdog.start()
+        try:
+            from lib.vncr_db import health_check, is_configured
+            if is_configured():
+                pg_status = await health_check()
+                ok_dbs = [k for k, ok in pg_status.items() if ok]
+                fail_dbs = [k for k, ok in pg_status.items() if not ok]
+                if fail_dbs:
+                    _log.warning(
+                        "VNCR PostgreSQL partial connectivity: ok=%s failed=%s (HTTP fallback active for failed)",
+                        ok_dbs, fail_dbs,
+                    )
+                else:
+                    _log.info("VNCR PostgreSQL connected: %s", ", ".join(ok_dbs))
+            else:
+                _log.info("VNCR PostgreSQL disabled or unconfigured; using HTTP APIs")
+        except Exception as e:  # noqa: BLE001
+            _log.warning("VNCR PostgreSQL startup health check failed: %s", e)
         # Sync the command tree once per process. setup_hook runs a single time per
         # login (unlike on_ready, which re-fires on every reconnect), so this never
         # hammers the global-sync rate limit. Wrapped so a transient Discord error
@@ -77,6 +94,14 @@ class VNClubBot(commands.Bot):
             _log.info("Synced %d command(s) globally", len(synced))
         except discord.HTTPException as e:
             _log.error("Command sync failed (keeping existing set; restart to retry): %s", e)
+
+    async def close(self):
+        try:
+            from lib.vncr_db import close_pools
+            await close_pools()
+        except Exception as e:  # noqa: BLE001
+            _log.debug("Error closing VNCR PostgreSQL pools: %s", e)
+        await super().close()
 
     async def on_resumed(self):
         self._last_heartbeat = time.time()

@@ -34,6 +34,8 @@ class JitenInfo:
     cover_url: Optional[str] = None
     unique_kanji_count: int = 0
     dialogue_percentage: float = 0.0
+    word_count: int = 0
+    unique_word_count: int = 0
 
 
 class JitenClient:
@@ -239,15 +241,54 @@ class JitenClient:
             payload = payload["data"]
         return payload if isinstance(payload, dict) else None
 
-    async def get_by_vndb_id(self, vndb_id: str) -> Optional[JitenInfo]:
+    async def get_by_vndb_id(self, vndb_id: str, *, need_cover: bool = False) -> Optional[JitenInfo]:
         """
         Convenience: VNDB id -> :class:`JitenInfo` (or ``None``).
 
-        Returns ``None`` for VNs not on jiten or when both retry attempts and
-        the underlying requests fail. Returns partial data when possible —
-        if ``character_count`` or ``difficulty_raw`` is missing from the
-        payload it is coerced to 0 / 0.0.
+        Checks the VNCR PostgreSQL ``jiten`` database first; when available and
+        no row exists, returns ``None`` without hitting api.jiten.moe. When
+        ``need_cover=True`` and PG has no cached cover URL, fetches the deck
+        detail from api.jiten.moe to obtain the SFW cover fallback.
         """
+        from lib.vncr_db import get_jiten_info_pg
+        pg_ok, pg_row = await get_jiten_info_pg(vndb_id)
+        if pg_ok:
+            if pg_row is None:
+                return None
+            info = JitenInfo(
+                deck_id=pg_row["deck_id"],
+                character_count=pg_row["character_count"],
+                difficulty_raw=pg_row["difficulty_raw"],
+                cover_url=pg_row.get("cover_url"),
+                unique_kanji_count=pg_row.get("unique_kanji_count", 0),
+                dialogue_percentage=pg_row.get("dialogue_percentage", 0.0),
+                word_count=pg_row.get("word_count", 0),
+                unique_word_count=pg_row.get("unique_word_count", 0),
+            )
+            if need_cover and not info.cover_url:
+                cached = self._deck_info_cache.get(info.deck_id)
+                if cached is not None and (time.time() - cached[1]) < self.DECK_INFO_TTL_SECONDS:
+                    if cached[0] and cached[0].cover_url:
+                        info.cover_url = cached[0].cover_url
+                        return info
+                detail: Optional[Dict[str, Any]] = None
+                try:
+                    if self.session is not None:
+                        detail = await self.get_deck_detail(info.deck_id)
+                    else:
+                        async with JitenClient(self.client_name, self.client_version) as tmp:
+                            detail = await tmp.get_deck_detail(info.deck_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("jiten cover fetch failed for deck=%s: %s", info.deck_id, exc)
+                if detail:
+                    main_deck = detail.get("mainDeck") if isinstance(detail.get("mainDeck"), dict) else detail
+                    cover_url = main_deck.get("coverName") or None
+                    if cover_url:
+                        info.cover_url = cover_url
+                        self._deck_info_cache[info.deck_id] = (info, time.time())
+                        self._evict_expired()
+            return info
+
         deck_id = await self.resolve_deck_id(vndb_id)
         if deck_id is None:
             return None

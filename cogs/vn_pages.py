@@ -27,6 +27,7 @@ from lib.autocomplete import vn_autocomplete
 from lib.bot import VNClubBot
 from lib.desciption_processing import replace_bbcode, to_plain_text
 from lib.jiten_client import JitenClient, JitenInfo, resolve_display_cover
+from lib.vncr_db import ExternalRatings, get_external_ratings
 from lib.monthly_banner import format_length_tier
 from lib.pagination import BasePaginationView, PAGE_BLOCKS, PAGE_ROWS, PAGE_TEXT_BUDGET
 from lib.ratings import format_average, format_rating, normalize
@@ -150,13 +151,34 @@ def _cover(details: VNDetails, jiten: Optional[JitenInfo]) -> Optional[str]:
     return url if url and not is_nsfw else None
 
 
-def _link_buttons(vndb_id: str, jiten: Optional[JitenInfo]) -> list[discord.ui.Button]:
-    buttons = [discord.ui.Button(label="VNDB", style=discord.ButtonStyle.link, url=f"https://vndb.org/{vndb_id}")]
+def _link_buttons(
+    vndb_id: str,
+    jiten: Optional[JitenInfo],
+    external: Optional[ExternalRatings] = None,
+    *,
+    row: Optional[int] = None,
+) -> list[discord.ui.Button]:
+    kwargs = {"row": row} if row is not None else {}
+    buttons = [discord.ui.Button(
+        label="VNDB", style=discord.ButtonStyle.link,
+        url=f"https://vndb.org/{vndb_id}", **kwargs,
+    )]
     if jiten is not None and getattr(jiten, "deck_id", None) is not None:
         buttons.append(discord.ui.Button(
             label="jiten.moe", style=discord.ButtonStyle.link,
-            url=f"https://jiten.moe/decks/media/{jiten.deck_id}/detail",
+            url=f"https://jiten.moe/decks/media/{jiten.deck_id}/detail", **kwargs,
         ))
+    if external is not None:
+        if external.egs_url:
+            buttons.append(discord.ui.Button(
+                label="EroGamescape", style=discord.ButtonStyle.link,
+                url=external.egs_url, **kwargs,
+            ))
+        if external.bangumi_url:
+            buttons.append(discord.ui.Button(
+                label="Bangumi", style=discord.ButtonStyle.link,
+                url=external.bangumi_url, **kwargs,
+            ))
     return buttons
 
 
@@ -501,16 +523,18 @@ class VNPages(commands.Cog):
             e["title"] = titles.get(vid)
         return entries
 
-    async def _jiten(self, vndb_id: str) -> Optional[JitenInfo]:
+    async def _jiten(self, vndb_id: str, *, need_cover: bool = False) -> Optional[JitenInfo]:
         try:
             async with JitenClient() as jiten:
-                return await jiten.get_by_vndb_id(vndb_id)
+                return await jiten.get_by_vndb_id(vndb_id, need_cover=need_cover)
         except Exception as e:  # noqa: BLE001
             _log.warning("jiten lookup failed for %s: %s", vndb_id, e)
             return None
 
-    async def _details(self, vndb_id: str) -> VNDetails:
-        details = await fetch_vn_details(vndb_id)
+    async def _details(self, vndb_id: str, *, include_rich_external: bool = False) -> VNDetails:
+        details = await fetch_vn_details(
+            vndb_id, include_rich_external=include_rich_external,
+        )
         if details is None:
             raise BotError(
                 f"vn details unavailable for {vndb_id}",
@@ -571,14 +595,14 @@ class VNPages(commands.Cog):
         try:
             vndb_id = await self._resolve(title)
             details = await self._details(vndb_id)
-            jiten = await self._jiten(vndb_id)
+            jiten = await self._jiten(vndb_id, need_cover=details.image_is_nsfw)
             stats = await self.club_stats(vndb_id, interaction.guild_id)
             embed = self.card_embed(details, jiten, stats)
             view = discord.ui.View(timeout=None)
-            for button in _link_buttons(vndb_id, jiten):
-                view.add_item(button)
             view.add_item(page_button("vnrat", vndb_id, row=0))
             view.add_item(page_button("vninfo", vndb_id, row=0))
+            for button in _link_buttons(vndb_id, jiten, details.external_ratings, row=1):
+                view.add_item(button)
             view.stop()
             await interaction.followup.send(embed=embed, view=view)
         except BotError as e:
@@ -633,6 +657,29 @@ class VNPages(commands.Cog):
                 value=f"{details.rating / 10:.1f}/10\n{style.plural(details.votecount, 'vote')}",
                 inline=True,
             )
+        ext = details.external_ratings
+        if ext is not None:
+            if ext.egs_median is not None and ext.egs_median > 0:
+                egs_val = f"Median {ext.egs_median}"
+                if ext.egs_average and ext.egs_average != ext.egs_median:
+                    egs_val += f" (avg {ext.egs_average})"
+                if ext.egs_count:
+                    egs_val += f"\n{style.plural(ext.egs_count, 'vote')}"
+                embed.add_field(name="EroGamescape", value=egs_val, inline=True)
+            if ext.bangumi_score is not None and ext.bangumi_score > 0:
+                bgm_val = f"{ext.bangumi_score:.1f}/10"
+                if ext.bangumi_rank:
+                    bgm_val += f" (#{ext.bangumi_rank:,})"
+                if ext.bangumi_votes:
+                    bgm_val += f"\n{style.plural(ext.bangumi_votes, 'vote')}"
+                embed.add_field(name="Bangumi", value=bgm_val, inline=True)
+            sites_rated = sum(1 for ok in (
+                bool(details.rating and details.rating > 0),
+                bool(ext.egs_median and ext.egs_median > 0),
+                bool(ext.bangumi_score and ext.bangumi_score > 0),
+            ) if ok)
+            if ext.consensus_score is not None and ext.consensus_score > 0 and sites_rated >= 2:
+                embed.set_footer(text=f"Consensus score: {ext.consensus_score:.2f}/10")
         s_all = stats["all"]
         if s_all["readers"]:
             label = "VN Club, all servers" if stats["here"] is not None else "VN Club"
@@ -673,9 +720,76 @@ class VNPages(commands.Cog):
             if details.average and round(details.average) != round(details.rating):
                 score += f"\nmean {details.average / 10:.1f}"
             add("VNDB score", score)
+        ext = details.external_ratings
+        if ext is not None:
+            if ext.egs_median is not None and ext.egs_median > 0:
+                egs_lines = [f"Median {ext.egs_median}"]
+                if ext.egs_average:
+                    egs_lines[0] += f" · avg {ext.egs_average}"
+                if ext.egs_stdev:
+                    egs_lines[0] += f" (±{ext.egs_stdev})"
+                if ext.egs_count:
+                    egs_lines.append(style.plural(ext.egs_count, "vote"))
+                time_bits = []
+                if ext.egs_playtime_median:
+                    time_bits.append(f"~{ext.egs_playtime_median} h median")
+                if ext.egs_fun_time_median:
+                    time_bits.append(f"{ext.egs_fun_time_median} h to hook")
+                if ext.egs_has_trial:
+                    time_bits.append("trial available")
+                if time_bits:
+                    egs_lines.append(" · ".join(time_bits))
+                add("EroGamescape", "\n".join(egs_lines))
+            if ext.bangumi_score is not None and ext.bangumi_score > 0:
+                bgm_lines = [f"{ext.bangumi_score:.1f}/10"]
+                if ext.bangumi_rank:
+                    bgm_lines[0] += f" (rank #{ext.bangumi_rank:,})"
+                if ext.bangumi_votes:
+                    bgm_lines.append(style.plural(ext.bangumi_votes, "vote"))
+                if ext.bangumi_favorite:
+                    fav_bits = []
+                    if ext.bangumi_favorite.get("done"):
+                        fav_bits.append(f"{ext.bangumi_favorite['done']:,} done")
+                    if ext.bangumi_favorite.get("wish"):
+                        fav_bits.append(f"{ext.bangumi_favorite['wish']:,} wish")
+                    if fav_bits:
+                        bgm_lines.append(" · ".join(fav_bits))
+                add("Bangumi", "\n".join(bgm_lines))
+            sites_rated = sum(1 for ok in (
+                bool(details.rating and details.rating > 0),
+                bool(ext.egs_median and ext.egs_median > 0),
+                bool(ext.bangumi_score and ext.bangumi_score > 0),
+            ) if ok)
+            if ext.consensus_score is not None and ext.consensus_score > 0 and sites_rated >= 2:
+                add("Consensus", f"{ext.consensus_score:.2f}/10")
         add("Platforms", ", ".join(platform_label(p) for p in details.platforms), inline=False)
         tags = safe_tags(details, FULL_TAG_LIMIT)
         add("Tags", " · ".join(inert_text(t, 40) for t in tags), inline=False)
+
+        if ext is not None:
+            egs_detail_lines = []
+            if ext.egs_brand and ext.egs_brand not in details.developers:
+                egs_detail_lines.append(f"Brand: {inert_text(ext.egs_brand, 60)}")
+            if ext.egs_genre:
+                egs_detail_lines.append(f"Genre: {inert_text(ext.egs_genre, 60)}")
+            if ext.egs_top_povs:
+                pov_str = " · ".join(
+                    f"{inert_text(title, 36)} ({cnt:,})"
+                    for title, cnt in ext.egs_top_povs
+                )
+                egs_detail_lines.append(f"POVs: {pov_str}")
+            add("EroGamescape", "\n".join(egs_detail_lines), inline=False)
+
+            bgm_detail_lines = []
+            if ext.bangumi_name_cn:
+                bgm_detail_lines.append(f"Chinese title: {inert_text(ext.bangumi_name_cn, 80)}")
+            if ext.bangumi_top_tags:
+                tag_str = " · ".join(
+                    f"{inert_text(tname, 28)} ({tcnt:,})"
+                    for tname, tcnt in ext.bangumi_top_tags
+                )
+                bgm_detail_lines.append(f"Tags: {tag_str}")
+            add("Bangumi", "\n".join(bgm_detail_lines), inline=False)
 
         if jiten is not None:
             bits = []
@@ -718,6 +832,11 @@ class VNPages(commands.Cog):
             for x in details.extlinks[:FULL_LINK_LIMIT]
             if isinstance(x.get("url"), str) and _SAFE_URL.fullmatch(x["url"])
         ]
+        if ext is not None:
+            if ext.egs_url:
+                links.append(f"[EroGamescape]({ext.egs_url})")
+            if ext.bangumi_url:
+                links.append(f"[Bangumi]({ext.bangumi_url})")
         add("Links", " · ".join(links), inline=False)
 
         cover = _cover(details, jiten)
@@ -766,15 +885,17 @@ class VNPages(commands.Cog):
             _log.exception("/ratings failed")
             await handle_command_error(interaction, e, "Couldn't load ratings.")
 
-    async def _vn_title_and_cover(self, vndb_id: str) -> tuple[str, Optional[str], Optional[JitenInfo]]:
+    async def _vn_title_and_cover(self, vndb_id: str) -> tuple[str, Optional[str], Optional[JitenInfo], Optional[ExternalRatings]]:
         details = await fetch_vn_details(vndb_id)
-        jiten = await self._jiten(vndb_id)
+        need_cover = details.image_is_nsfw if details is not None else False
+        jiten = await self._jiten(vndb_id, need_cover=need_cover)
         if details is not None:
-            return details.display_title, _cover(details, jiten), jiten
+            return details.display_title, _cover(details, jiten), jiten, details.external_ratings
         cached = await from_vndb_id(self.bot, vndb_id)
+        external = await get_external_ratings(vndb_id)
         if cached is None:
-            return vndb_id, None, jiten
-        return cached.title_ja or cached.title_en or vndb_id, _cover(cached, jiten), jiten
+            return vndb_id, None, jiten, external
+        return cached.title_ja or cached.title_en or vndb_id, _cover(cached, jiten), jiten, external
 
     async def send_vn_ratings(self, interaction: discord.Interaction, vndb_id: str,
                               src: str, ephemeral: bool = False) -> None:
@@ -784,7 +905,7 @@ class VNPages(commands.Cog):
                 (await self.vn_entries(vndb_id, interaction.guild_id)).items()
             ) if has_score_or_text(e)
         }
-        display_title, _cover_url, jiten = await self._vn_title_and_cover(vndb_id)
+        display_title, _cover_url, jiten, external = await self._vn_title_and_cover(vndb_id)
         if not people:
             await interaction.followup.send(
                 style.info(f"Nobody in this server has rated **{inert_text(display_title, 80)}** yet."),
@@ -818,7 +939,7 @@ class VNPages(commands.Cog):
         extras: list[discord.ui.Item] = []
         if any(is_written(e) for e in people.values()):
             extras.append(page_button("vnrev", vndb_id, src))
-        extras += [b for b in _link_buttons(vndb_id, jiten) if not ephemeral]
+        extras += [b for b in _link_buttons(vndb_id, jiten, external) if not ephemeral]
         for item in extras:
             item.row = 1
         await send_pages(interaction, view, extras, ephemeral=ephemeral)
@@ -867,7 +988,7 @@ class VNPages(commands.Cog):
                 (await self.vn_entries(vndb_id, interaction.guild_id)).items()
             ) if is_written(e)
         }
-        display_title, _cover_url, _jiten = await self._vn_title_and_cover(vndb_id)
+        display_title, _cover_url, _jiten, _ext = await self._vn_title_and_cover(vndb_id)
         if not people:
             await interaction.followup.send(
                 style.info(f"No written reviews of **{inert_text(display_title, 80)}** in this server yet."),
@@ -922,8 +1043,8 @@ class VNPages(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             if action == "vninfo":
-                details = await self._details(key)
-                jiten = await self._jiten(key)
+                details = await self._details(key, include_rich_external=True)
+                jiten = await self._jiten(key, need_cover=details.image_is_nsfw)
                 stats = await self.club_stats(key, interaction.guild_id)
                 await interaction.followup.send(
                     embed=self.full_info_embed(details, jiten, stats), ephemeral=True,

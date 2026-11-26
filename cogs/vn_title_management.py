@@ -41,7 +41,8 @@ from lib import style
 from lib.ratings import format_rating
 from lib.theme_service import load_period_theme
 from lib.themes import rules_summary
-from lib.embeds import EmbedBuilder, build_vn_links_view
+from lib.embeds import EmbedBuilder, build_vn_links_view, format_external_scores_compact
+from lib.vncr_db import get_external_ratings
 from lib.autocomplete import (
     vn_autocomplete, vn_pool_autocomplete,
     month_picker_autocomplete, month_int_autocomplete, year_autocomplete,
@@ -75,16 +76,21 @@ class SeasonNavOverviewView(discord.ui.View):
         season_year: int,
         links_vndb_id: Optional[str],
         links_jiten_deck,
+        links_egs_id: Optional[int] = None,
+        links_bangumi_id: Optional[int] = None,
     ):
         super().__init__(timeout=300)
         self._cog = cog
         self._guild_id = guild_id
         self._season_value = season_value
         self._season_year = season_year
-        # Embed the existing VNDB/jiten link buttons inline, when applicable,
-        # so users still get one-click access to the seasonal pick's pages.
+        # Embed the existing VNDB/jiten/EGS/Bangumi link buttons inline, when
+        # applicable, so users still get one-click access to the seasonal pick's pages.
         if links_vndb_id is not None:
-            link_view = build_vn_links_view(links_vndb_id, links_jiten_deck)
+            link_view = build_vn_links_view(
+                links_vndb_id, links_jiten_deck,
+                egs_id=links_egs_id, bangumi_id=links_bangumi_id,
+            )
             for child in list(link_view.children):
                 # Reparent: detach from the temp view and add to ours so
                 # discord.py treats them as our children for routing.
@@ -114,6 +120,8 @@ class SeasonNavOverviewView(discord.ui.View):
             season_year=new_year,
             links_vndb_id=payload["vndb_id"],
             links_jiten_deck=payload["jiten_deck"],
+            links_egs_id=payload.get("egs_id"),
+            links_bangumi_id=payload.get("bangumi_id"),
         )
         file = discord.File(
             io.BytesIO(payload["buf_bytes"]), filename=payload["filename"],
@@ -627,7 +635,7 @@ class PoolBannerPaginator(discord.ui.View):
         return self.entries[self.index]
 
     def _add_link_buttons(self) -> None:
-        """Append VNDB / jiten link buttons for the current entry to row 1."""
+        """Append VNDB / jiten / EGS / Bangumi link buttons for the current entry to row 1."""
         entry = self._current()
         self.add_item(discord.ui.Button(
             label="VNDB",
@@ -640,6 +648,20 @@ class PoolBannerPaginator(discord.ui.View):
                 label="jiten.moe",
                 style=discord.ButtonStyle.link,
                 url=f"https://jiten.moe/decks/media/{entry['jiten_deck_id']}/detail",
+                row=1,
+            ))
+        if entry.get("egs_id"):
+            self.add_item(discord.ui.Button(
+                label="EroGamescape",
+                style=discord.ButtonStyle.link,
+                url=f"https://erogamescape.dyndns.org/~ap2/ero/toukei_kaiseki/game.php?game={entry['egs_id']}",
+                row=1,
+            ))
+        if entry.get("bangumi_id"):
+            self.add_item(discord.ui.Button(
+                label="Bangumi",
+                style=discord.ButtonStyle.link,
+                url=f"https://bgm.tv/subject/{entry['bangumi_id']}",
                 row=1,
             ))
 
@@ -1158,19 +1180,32 @@ class VNTitleManagement(commands.Cog):
         jiten_data = None
         try:
             async with JitenClient() as jiten:
-                jiten_data = await jiten.get_by_vndb_id(vn_info.vndb_id)
+                jiten_data = await jiten.get_by_vndb_id(
+                    vn_info.vndb_id, need_cover=bool(vn_info.thumbnail_is_nsfw),
+                )
             if jiten_data:
                 jiten_deck_id = jiten_data.deck_id
         except Exception as e:  # noqa: BLE001
             _log.warning("jiten lookup failed for %s: %s", vn_info.vndb_id, e)
 
+        external = None
+        try:
+            external = await get_external_ratings(vn_info.vndb_id)
+        except Exception as e:  # noqa: BLE001
+            _log.debug("external ratings lookup failed for %s: %s", vn_info.vndb_id, e)
+
         embed = await EmbedBuilder.create_vn_info_embed(
             vn_info, start_month, end_month, points,
             color=style.ACCENT,
             pool_id=new_pool_id, jiten_data=jiten_data,
+            external_ratings=external,
         )
 
-        view = build_vn_links_view(vn_info.vndb_id, jiten_deck_id)
+        view = build_vn_links_view(
+            vn_info.vndb_id, jiten_deck_id,
+            egs_id=external.egs_id if external else None,
+            bangumi_id=external.bangumi_id if external else None,
+        )
         await interaction.followup.send(
             content=style.ok(
                 f"Added to the pool as **#{new_pool_id}** "
@@ -1524,10 +1559,20 @@ class VNTitleManagement(commands.Cog):
         jiten_data = None
         try:
             async with JitenClient() as jiten:
-                jiten_data = await jiten.get_by_vndb_id(vndb_id)
+                jiten_data = await jiten.get_by_vndb_id(
+                    vndb_id, need_cover=bool(vn_info and vn_info.thumbnail_is_nsfw),
+                )
             jiten_deck_id = jiten_data.deck_id if jiten_data else None
         except Exception as e:  # noqa: BLE001
             _log.warning("jiten lookup failed for /pool_entry %s: %s", vndb_id, e)
+
+        external = None
+        vndb_extras = {}
+        try:
+            external = await get_external_ratings(vndb_id)
+            vndb_extras = await fetch_vndb_extras(vndb_id)
+        except Exception as e:  # noqa: BLE001
+            _log.debug("extras lookup failed for /pool_entry %s: %s", vndb_id, e)
 
         display_title = (
             (vn_info.title_ja if vn_info else None)
@@ -1550,6 +1595,14 @@ class VNTitleManagement(commands.Cog):
         embed.add_field(name="Status", value=status_text, inline=True)
         embed.add_field(name="Period", value=style.month_range(start_m, end_m), inline=True)
         embed.add_field(name="Points", value=f"{pts:,}点", inline=True)
+        score_bits: list[str] = []
+        if vndb_extras.get("rating"):
+            score_bits.append(f"VNDB **{vndb_extras['rating'] / 10:.1f}**")
+        ext_compact = format_external_scores_compact(external)
+        if ext_compact:
+            score_bits.append(ext_compact)
+        if score_bits:
+            embed.add_field(name="Scores", value=" · ".join(score_bits), inline=False)
         if cycle_id is not None:
             vote_kind = (kind or "monthly").capitalize()
             embed.add_field(
@@ -1615,7 +1668,11 @@ class VNTitleManagement(commands.Cog):
                 inline=False,
             )
 
-        view = build_vn_links_view(vndb_id, jiten_deck_id)
+        view = build_vn_links_view(
+            vndb_id, jiten_deck_id,
+            egs_id=external.egs_id if external else None,
+            bangumi_id=external.bangumi_id if external else None,
+        )
         await interaction.followup.send(embed=embed, view=view)
 
     @pool_entry.autocomplete("id")
@@ -2049,16 +2106,26 @@ class VNTitleManagement(commands.Cog):
 
                 jiten_data = None
                 try:
-                    jiten_data = await jiten.get_by_vndb_id(vndb_id)
+                    jiten_data = await jiten.get_by_vndb_id(
+                        vndb_id, need_cover=bool(vn_info.thumbnail_is_nsfw),
+                    )
                 except Exception as e:  # noqa: BLE001
                     _log.warning("jiten lookup failed for %s: %s", vndb_id, e)
                 jiten_deck_id = jiten_data.deck_id if jiten_data else None
+
+                external = None
+                try:
+                    external = await get_external_ratings(vndb_id)
+                except Exception as e:  # noqa: BLE001
+                    _log.debug("external ratings lookup failed for %s: %s", vndb_id, e)
 
                 payload: dict = {
                     "pool_id": _id,
                     "vndb_id": vndb_id,
                     "title": vn_info.title_ja or vn_info.title_en or vndb_id,
                     "jiten_deck_id": jiten_deck_id,
+                    "egs_id": external.egs_id if external else None,
+                    "bangumi_id": external.bangumi_id if external else None,
                 }
                 if embed:
                     payload["legacy_embed"] = await EmbedBuilder.create_vn_info_embed(
@@ -2066,6 +2133,7 @@ class VNTitleManagement(commands.Cog):
                         title_prefix=embed_title_prefix,
                         color=style.ACCENT,
                         pool_id=_id, jiten_data=jiten_data,
+                        external_ratings=external,
                     )
                 else:
                     vndb_extras = await fetch_vndb_extras(vndb_id)
@@ -2096,7 +2164,10 @@ class VNTitleManagement(commands.Cog):
         # Single-entry path: keep the original simple message shape so a
         # 1-pick server doesn't suddenly grow nav buttons it can't use.
         first = entries[0]
-        link_view = build_vn_links_view(first["vndb_id"], first["jiten_deck_id"])
+        link_view = build_vn_links_view(
+            first["vndb_id"], first["jiten_deck_id"],
+            egs_id=first.get("egs_id"), bangumi_id=first.get("bangumi_id"),
+        )
         if len(entries) == 1:
             if embed:
                 await interaction.followup.send(
@@ -2184,6 +2255,8 @@ class VNTitleManagement(commands.Cog):
             season_year=season_year,
             links_vndb_id=payload["vndb_id"],
             links_jiten_deck=payload["jiten_deck"],
+            links_egs_id=payload.get("egs_id"),
+            links_bangumi_id=payload.get("bangumi_id"),
         )
         file = discord.File(
             io.BytesIO(payload["buf_bytes"]), filename=payload["filename"],
@@ -2227,6 +2300,7 @@ class VNTitleManagement(commands.Cog):
         s_id: Optional[int] = None
         s_vndb_id: Optional[str] = None
         seasonal_jiten = None
+        seasonal_extras: dict = {}
         seasonal_buf = None
         seasonal_title: Optional[str] = None
         async with JitenClient() as jiten, MonthlyBannerGenerator() as banner_gen:
@@ -2239,7 +2313,9 @@ class VNTitleManagement(commands.Cog):
                 seasonal_title = seasonal_vn.title_ja or seasonal_vn.title_en or s_vndb_id
 
                 try:
-                    seasonal_jiten = await jiten.get_by_vndb_id(s_vndb_id)
+                    seasonal_jiten = await jiten.get_by_vndb_id(
+                        s_vndb_id, need_cover=bool(seasonal_vn.thumbnail_is_nsfw),
+                    )
                 except Exception as e:  # noqa: BLE001
                     _log.warning("jiten lookup failed for seasonal %s: %s", s_vndb_id, e)
 
@@ -2269,7 +2345,7 @@ class VNTitleManagement(commands.Cog):
                     m_jiten = None
                     if bool(m_vn.thumbnail_is_nsfw):
                         try:
-                            m_jiten = await jiten.get_by_vndb_id(m_vndb_id)
+                            m_jiten = await jiten.get_by_vndb_id(m_vndb_id, need_cover=True)
                         except Exception as e:  # noqa: BLE001
                             _log.warning(
                                 "jiten lookup failed for monthly pick %s: %s",
@@ -2292,12 +2368,16 @@ class VNTitleManagement(commands.Cog):
         if seasonal_rows and s_vndb_id is not None:
             content = f"**{inert_text(seasonal_title)}**{style.SEP}{season_label}"
             seasonal_jiten_deck = seasonal_jiten.deck_id if seasonal_jiten else None
+            seasonal_egs_id = seasonal_extras.get("egs_id")
+            seasonal_bangumi_id = seasonal_extras.get("bangumi_id")
         else:
             content = style.info(
                 f"No seasonal VN is set for {season_label}. "
                 "Showing the monthly picks."
             )
             seasonal_jiten_deck = None
+            seasonal_egs_id = None
+            seasonal_bangumi_id = None
         # Return the rendered bytes (not a discord.File) so the cache layer
         # can reuse the same render across multiple sends — discord.File
         # consumes the underlying buffer position-wise and isn't safely
@@ -2309,6 +2389,8 @@ class VNTitleManagement(commands.Cog):
             "content": content,
             "vndb_id": s_vndb_id,
             "jiten_deck": seasonal_jiten_deck,
+            "egs_id": seasonal_egs_id,
+            "bangumi_id": seasonal_bangumi_id,
         }
 
     def _invalidate_season_overview_cache(self) -> None:
