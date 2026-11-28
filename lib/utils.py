@@ -888,11 +888,12 @@ LEFT JOIN vn_cycles c ON c.id = vt.cycle_id
 # silently reorder via alphabetical fallback.
 _POOL_STATUS_ORDER = (
     "CASE vt.status "
-    "WHEN 'monthly' THEN 0 "
-    "WHEN 'seasonal' THEN 1 "
-    "WHEN 'special' THEN 2 "
-    "WHEN 'nominated' THEN 3 "
-    "ELSE 4 END"
+    "WHEN 'group_read' THEN 0 "
+    "WHEN 'monthly' THEN 1 "
+    "WHEN 'seasonal' THEN 2 "
+    "WHEN 'special' THEN 3 "
+    "WHEN 'nominated' THEN 4 "
+    "ELSE 5 END"
 )
 
 
@@ -1068,6 +1069,11 @@ class DatabaseQueries:
         cycle_id INTEGER,
         nominator_user_id INTEGER,
         title_cache TEXT,
+        start_date TEXT,
+        end_date TEXT,
+        duration_days INTEGER,
+        estimated_hours REAL,
+        discord_event_id TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );"""
     
@@ -1360,7 +1366,9 @@ class DatabaseQueries:
         closed_at TIMESTAMP,
         closes_at TIMESTAMP,
         vote_ui TEXT,
-        allowed_role_id INTEGER
+        allowed_role_id INTEGER,
+        duration_days_override INTEGER,
+        discord_event_id TEXT
     );"""
 
     CREATE_VN_VOTES_TABLE = """
@@ -1514,7 +1522,7 @@ class DatabaseQueries:
            COUNT(v.id) AS votes
     FROM vn_titles vt
     LEFT JOIN vn_votes v ON v.nomination_id = vt.id AND v.cycle_id = vt.cycle_id
-    WHERE vt.cycle_id = ? AND vt.status IN ('nominated', 'monthly', 'seasonal')
+    WHERE vt.cycle_id = ? AND vt.status IN ('nominated', 'monthly', 'seasonal', 'group_read')
     GROUP BY vt.id
     ORDER BY votes DESC, vt.id ASC;
     """
@@ -1587,7 +1595,7 @@ class DatabaseQueries:
       AND (? IS NULL OR guild_id IS NULL OR guild_id = ?)
       AND start_month <= ?
       AND end_month >= ?
-      AND status IN ('monthly', 'seasonal', 'special')
+      AND status IN ('monthly', 'seasonal', 'special', 'group_read')
     ORDER BY start_month;
     """
 
@@ -1795,7 +1803,7 @@ class DatabaseQueries:
            vt.created_at
     FROM vn_titles vt
     LEFT JOIN vndb_cache vc ON vc.vndb_id = vt.vndb_id
-    WHERE vt.cycle_id = ? AND vt.status IN ('nominated', 'monthly', 'seasonal')
+    WHERE vt.cycle_id = ? AND vt.status IN ('nominated', 'monthly', 'seasonal', 'group_read')
     ORDER BY vt.created_at ASC;
     """
 
@@ -1850,6 +1858,54 @@ class DatabaseQueries:
     UPDATE vn_titles SET status = ? WHERE id = ?;
     """
 
+    PROMOTE_NOMINATION_TO_GROUP_READ = """
+    UPDATE vn_titles
+    SET status = ?,
+        start_month = ?,
+        end_month = ?,
+        start_date = ?,
+        end_date = ?,
+        duration_days = ?,
+        estimated_hours = ?,
+        discord_event_id = ?
+    WHERE id = ?;
+    """
+
+    SET_CYCLE_DURATION_OVERRIDE = """
+    UPDATE vn_cycles SET duration_days_override = ? WHERE id = ?;
+    """
+
+    GET_CYCLE_DURATION_OVERRIDE = """
+    SELECT duration_days_override FROM vn_cycles WHERE id = ?;
+    """
+
+    SET_CYCLE_EVENT_ID = """
+    UPDATE vn_cycles SET discord_event_id = ? WHERE id = ?;
+    """
+
+    SET_VN_TITLE_EVENT_ID = """
+    UPDATE vn_titles SET discord_event_id = ? WHERE id = ?;
+    """
+
+    GET_CYCLE_WINNER_EVENTS = """
+    SELECT id, discord_event_id
+    FROM vn_titles
+    WHERE cycle_id = ? AND discord_event_id IS NOT NULL;
+    """
+
+    DEMOTE_GROUP_READ_CYCLE_PICKS = """
+    UPDATE vn_titles
+    SET status = 'nominated',
+        start_month = 'group_read',
+        end_month = 'group_read',
+        start_date = NULL,
+        end_date = NULL,
+        duration_days = NULL,
+        estimated_hours = NULL,
+        discord_event_id = NULL
+    WHERE cycle_id = ? AND status = 'group_read';
+    """
+
     # Reopen a previously-closed cycle in place. Flips phase back to
     # 'voting', clears announcement_*/closed_at/closes_at so the panel
     # treats it as freshly-opened (admin posts a new vote menu via
@@ -1882,7 +1938,7 @@ class DatabaseQueries:
     # Bind: (start_month, end_month, guild_id).
     DEMOTE_PERIOD_PICKS_TO_NOMINATIONS = """
     UPDATE vn_titles SET status = 'nominated'
-    WHERE status IN ('monthly', 'seasonal')
+    WHERE status IN ('monthly', 'seasonal', 'group_read')
       AND cycle_id IS NOT NULL
       AND start_month = ? AND end_month = ?
       AND (guild_id IS NULL OR guild_id = ?);
@@ -1908,10 +1964,22 @@ class DatabaseQueries:
       AND (guild_id IS NULL OR guild_id = ?)
       AND vndb_id IN (
           SELECT vndb_id FROM vn_titles
-          WHERE status IN ('monthly', 'seasonal')
+          WHERE status IN ('monthly', 'seasonal', 'group_read')
             AND cycle_id IS NOT NULL
             AND start_month = ? AND end_month = ?
             AND (guild_id IS NULL OR guild_id = ?)
+      );
+    """
+
+    DELETE_REDUNDANT_GROUP_READ_NOMS_FOR_REOPEN = """
+    DELETE FROM vn_titles
+    WHERE status = 'nominated'
+      AND cycle_id IS NULL
+      AND start_month = 'group_read' AND end_month = 'group_read'
+      AND (guild_id IS NULL OR guild_id = ?)
+      AND vndb_id IN (
+          SELECT vndb_id FROM vn_titles
+          WHERE cycle_id = ? AND status = 'group_read'
       );
     """
 

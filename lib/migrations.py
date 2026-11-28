@@ -65,6 +65,7 @@ async def run_migrations(bot) -> None:
         await _create_user_settings_table(bot)
         await _create_vndb_link_tables(bot)
         await _create_reply_visibility_tables(bot)
+        await _add_group_read_fields(bot)
     except Exception:
         _log.exception("Migrations failed; aborting startup so the container restart-loops cleanly")
         raise
@@ -316,7 +317,9 @@ async def _create_cycle_tables(bot) -> None:
             announcement_channel_id INTEGER,
             announcement_message_id INTEGER,
             opened_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            closed_at TIMESTAMP
+            closed_at TIMESTAMP,
+            duration_days_override INTEGER,
+            discord_event_id TEXT
         )
     """)
     await bot.RUN("""
@@ -1371,3 +1374,33 @@ async def _create_reply_visibility_tables(bot) -> None:
         );
         """
     )
+
+
+async def _add_group_read_fields(bot) -> None:
+    """Add duration-based group-read and Discord Scheduled Event columns.
+
+    Idempotent — checks column names before ALTER TABLE on both ``vn_titles``
+    and ``vn_cycles`` so historical monthly/seasonal rows stay intact.
+    """
+    title_cols = await _column_names(bot, "vn_titles")
+    if title_cols:
+        for col_name, col_type in (
+            ("start_date", "TEXT"),
+            ("end_date", "TEXT"),
+            ("duration_days", "INTEGER"),
+            ("estimated_hours", "REAL"),
+            ("discord_event_id", "TEXT"),
+        ):
+            if col_name not in title_cols:
+                _log.info("Adding %s column to vn_titles", col_name)
+                await bot.RUN(f"ALTER TABLE vn_titles ADD COLUMN {col_name} {col_type}")
+
+    cycle_cols = await _column_names(bot, "vn_cycles")
+    if cycle_cols:
+        for col_name, col_type in (
+            ("duration_days_override", "INTEGER"),
+            ("discord_event_id", "TEXT"),
+        ):
+            if col_name not in cycle_cols:
+                _log.info("Adding %s column to vn_cycles", col_name)
+                await bot.RUN(f"ALTER TABLE vn_cycles ADD COLUMN {col_name} {col_type}")

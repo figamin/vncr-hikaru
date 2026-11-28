@@ -1497,3 +1497,135 @@ async def fetch_vndb_ulist_pg(vndb_uid: str) -> Optional[list[dict[str, Any]]]:
             "alttitle": r["alttitle"],
         })
     return out
+
+
+async def get_vn_duration_signals(vndb_id: str) -> Optional[dict[str, Any]]:
+    """Fetch playtime distributions and completion risk across ``vndb_stats``, ``vndb``, and ``egs``."""
+    vid = _canonical_vn_id(vndb_id)
+    if not vid or not is_configured():
+        return None
+
+    stats_pool, vndb_pool = await asyncio.gather(
+        get_pool("vndb_stats"),
+        get_pool("vndb"),
+    )
+
+    async def _fetch_stats():
+        if stats_pool is None:
+            return None
+        try:
+            return await stats_pool.fetchrow(
+                """
+                SELECT
+                    vn.length, vn.length_minutes,
+                    vn.list_playing, vn.list_finished, vn.list_stalled, vn.list_dropped,
+                    ext.primary_egs_id, ext.egs_playtime_median, ext.egs_fun_time_median,
+                    ext.primary_bangumi_id
+                FROM visual_novels vn
+                LEFT JOIN vn_external_ratings ext ON ext.vn_id = vn.id
+                WHERE vn.id = $1
+                """,
+                vid,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("get_vn_duration_signals stats failed for %s: %s", vid, exc)
+            return None
+
+    async def _fetch_votes():
+        if vndb_pool is None:
+            return None
+        try:
+            return await vndb_pool.fetchrow(
+                """
+                SELECT
+                    count(*) AS all_n,
+                    percentile_cont(0.25) WITHIN GROUP (ORDER BY length) AS all_p25,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY length) AS all_med,
+                    percentile_cont(0.75) WITHIN GROUP (ORDER BY length) AS all_p75,
+                    count(*) FILTER (WHERE 'ja' = ANY(lang)) AS ja_n,
+                    percentile_cont(0.25) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'ja' = ANY(lang)) AS ja_p25,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'ja' = ANY(lang)) AS ja_med,
+                    percentile_cont(0.75) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'ja' = ANY(lang)) AS ja_p75,
+                    count(*) FILTER (WHERE 'en' = ANY(lang)) AS en_n,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'en' = ANY(lang)) AS en_med
+                FROM vn_length_votes
+                WHERE vid = $1 AND length > 0
+                """,
+                vid,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("get_vn_duration_signals vndb votes failed for %s: %s", vid, exc)
+            return None
+
+    stats_row, votes_row = await asyncio.gather(_fetch_stats(), _fetch_votes())
+    if stats_row is None and votes_row is None:
+        return None
+
+    sd = dict(stats_row) if stats_row else {}
+    vd = dict(votes_row) if votes_row else {}
+
+    egs_id = sd.get("primary_egs_id")
+    egs_row = None
+    if egs_id is not None:
+        egs_pool = await get_pool("egs")
+        if egs_pool is not None:
+            try:
+                egs_row = await egs_pool.fetchrow(
+                    """
+                    SELECT
+                        count(*) AS egs_play_votes,
+                        percentile_cont(0.25) WITHIN GROUP (ORDER BY total_play_time) AS egs_p25,
+                        percentile_cont(0.50) WITHIN GROUP (ORDER BY total_play_time) AS egs_med,
+                        percentile_cont(0.75) WITHIN GROUP (ORDER BY total_play_time) AS egs_p75
+                    FROM userreview
+                    WHERE game = $1
+                      AND total_play_time IS NOT NULL
+                      AND total_play_time > 0
+                    """,
+                    int(egs_id),
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("get_vn_duration_signals egs failed for %s: %s", vid, exc)
+    ed = dict(egs_row) if egs_row else {}
+
+    def _num(val: Any) -> Optional[float]:
+        return float(val) if val is not None else None
+
+    finished = int(sd.get("list_finished") or 0)
+    stalled = int(sd.get("list_stalled") or 0)
+    dropped = int(sd.get("list_dropped") or 0)
+    completion_sample = finished + stalled + dropped
+    stall_drop_rate = (
+        round((stalled + dropped) / completion_sample, 4)
+        if completion_sample >= 20
+        else None
+    )
+
+    egs_votes = int(ed.get("egs_play_votes") or 0)
+    egs_med = _num(ed.get("egs_med"))
+    if egs_med is None and sd.get("egs_playtime_median") is not None:
+        egs_med = float(sd["egs_playtime_median"])
+
+    return {
+        "vndb_id": vid,
+        "length": sd.get("length"),
+        "length_minutes": _num(sd.get("length_minutes")),
+        "vndb_all_votes": int(vd.get("all_n") or 0),
+        "vndb_all_p25_minutes": _num(vd.get("all_p25")),
+        "vndb_all_median_minutes": _num(vd.get("all_med")),
+        "vndb_all_p75_minutes": _num(vd.get("all_p75")),
+        "vndb_ja_votes": int(vd.get("ja_n") or 0),
+        "vndb_ja_p25_minutes": _num(vd.get("ja_p25")),
+        "vndb_ja_median_minutes": _num(vd.get("ja_med")),
+        "vndb_ja_p75_minutes": _num(vd.get("ja_p75")),
+        "vndb_en_votes": int(vd.get("en_n") or 0),
+        "vndb_en_median_minutes": _num(vd.get("en_med")),
+        "egs_id": int(egs_id) if egs_id is not None else None,
+        "egs_play_votes": egs_votes,
+        "egs_p25_hours": _num(ed.get("egs_p25")),
+        "egs_median_hours": egs_med,
+        "egs_p75_hours": _num(ed.get("egs_p75")),
+        "egs_fun_hours": _num(sd.get("egs_fun_time_median")),
+        "completion_sample": completion_sample if completion_sample > 0 else None,
+        "stall_drop_rate": stall_drop_rate,
+    }

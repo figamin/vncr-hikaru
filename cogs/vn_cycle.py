@@ -37,8 +37,9 @@ prevents two ACTIVE cycles per (guild, kind).
 """
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
-from typing import Optional
+from typing import Optional, Sequence
 
 import aiosqlite
 import discord
@@ -77,11 +78,16 @@ from lib.utils import (
 from lib.theme_service import gather_theme_attributes, load_period_theme
 from lib.themes import all_unverified, evaluate_theme
 from lib.vncr_db import get_external_ratings
+from lib.vn_duration import estimate_vn_duration, format_hours as _format_duration_hours
 from lib.vndb_api import from_vndb_id
 from lib.autocomplete import vn_autocomplete, month_picker_future_autocomplete
 from cogs.username_fetcher import cache_user
 
 _log = logging.getLogger(__name__)
+
+GROUP_READ_KIND = "group_read"
+GROUP_READ_PERIOD_SENTINEL = "group_read"
+_DEFAULT_GROUP_READ_DAYS = 30
 
 
 # ==================== HELPERS ====================
@@ -133,7 +139,7 @@ CYCLE_ALLOWED_ROLE_ID = 14
 
 
 def _cycle_period_label(cycle_row) -> str:
-    """Sync label like 'June 2026' (monthly) or 'Spring 2026' (seasonal).
+    """Sync label like 'Group Read', 'June 2026' (monthly), or 'Spring 2026' (seasonal).
 
     Does NOT include the "Season N" suffix because that requires a DB
     lookup against reading_logs to compute. Use
@@ -141,6 +147,8 @@ def _cycle_period_label(cycle_row) -> str:
     when you want the full label.
     """
     kind = cycle_row[CYCLE_KIND] or "monthly"
+    if kind == GROUP_READ_KIND:
+        return "Group Read"
     target_month = cycle_row[CYCLE_TARGET_MONTH]
     if kind == "monthly":
         return _month_label(target_month)
@@ -156,10 +164,11 @@ def _cycle_period_label(cycle_row) -> str:
 
 async def cycle_period_label_with_season(bot, cycle_row) -> str:
     """Async version of ``_cycle_period_label`` that adds ``· Season N``
-    for seasonal cycles. For monthly cycles (which don't carry a season
-    number), it just returns the month label as-is.
+    for seasonal cycles.
     """
     kind = cycle_row[CYCLE_KIND] or "monthly"
+    if kind == GROUP_READ_KIND:
+        return "Group Read"
     target_month = cycle_row[CYCLE_TARGET_MONTH]
     if kind == "monthly":
         return _month_label(target_month)
@@ -180,6 +189,8 @@ def _phase_words(phase) -> str:
 
 
 def _kind_label(kind) -> str:
+    if kind == GROUP_READ_KIND:
+        return "Group read"
     return "Seasonal" if kind == "seasonal" else "Monthly"
 
 
@@ -652,6 +663,76 @@ def _winners_after_tiebreak(tally: list, winner_count: int) -> list:
     return winners
 
 
+async def _create_group_read_event(
+    guild: Optional[discord.Guild],
+    title: str,
+    vndb_id: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    duration_days: int,
+    estimated_hours: Optional[float],
+) -> tuple[Optional[discord.ScheduledEvent], Optional[str]]:
+    """Create a Discord Scheduled Event spanning the group read duration."""
+    if guild is None or not hasattr(guild, "create_scheduled_event"):
+        return None, None
+    now = datetime.now(timezone.utc)
+    event_start = max(start_dt, now + timedelta(minutes=2))
+    event_end = max(end_dt, event_start + timedelta(days=1))
+
+    desc_lines = [
+        f"VNCR Group Read for {title} ({vndb_id}).",
+        f"Window: {duration_days} days.",
+    ]
+    if estimated_hours and estimated_hours > 0:
+        desc_lines.append(f"Estimated reading time: ~{_format_duration_hours(estimated_hours)}.")
+    desc_lines.extend([
+        f"VNDB: https://vndb.org/{vndb_id}",
+        "Log your reading sessions in Muramasa with /log_group_read!",
+    ])
+
+    try:
+        event = await guild.create_scheduled_event(
+            name=f"Group Read: {title}"[:100],
+            description="\n".join(desc_lines)[:1000],
+            start_time=event_start,
+            end_time=event_end,
+            entity_type=discord.EntityType.external,
+            privacy_level=discord.PrivacyLevel.guild_only,
+            location=f"VNCR Group Read ({vndb_id})"[:100],
+            reason=f"Group read vote succeeded for {vndb_id}",
+        )
+        return event, None
+    except discord.Forbidden:
+        return None, "Missing 'Manage Events' permission to create the scheduled event."
+    except discord.HTTPException as exc:
+        _log.warning("Failed to create Discord scheduled event for %s: %s", vndb_id, exc)
+        return None, f"Could not create scheduled event: {exc.text or exc.status}"
+
+
+async def _delete_group_read_event(guild: Optional[discord.Guild], event_id: Optional[str]) -> None:
+    """Best-effort delete/end a Discord Scheduled Event when reopening a group-read vote."""
+    if guild is None or not event_id:
+        return
+    try:
+        eid = int(event_id)
+    except (TypeError, ValueError):
+        return
+    event = None
+    if hasattr(guild, "get_scheduled_event"):
+        event = guild.get_scheduled_event(eid)
+    if event is None and hasattr(guild, "fetch_scheduled_event"):
+        try:
+            event = await guild.fetch_scheduled_event(eid)
+        except Exception:  # noqa: BLE001
+            return
+    if event is None:
+        return
+    try:
+        await event.delete(reason="Group read vote reopened")
+    except Exception as exc:  # noqa: BLE001
+        _log.debug("Could not delete scheduled event %s: %s", eid, exc)
+
+
 def _build_close_voting_summary(
     cycle_kind: str,
     period_label: str,
@@ -659,6 +740,8 @@ def _build_close_voting_summary(
     promoted_pool_ids: dict,
     *,
     tally=(),
+    duration_info: Optional[dict[int, dict]] = None,
+    event_notes: Sequence[str] = (),
 ) -> str:
     """Compose the admin's ephemeral followup after Close voting.
 
@@ -673,6 +756,7 @@ def _build_close_voting_summary(
         worth distinguishing in the message.
     """
     kind_label = _kind_label(cycle_kind)
+    extra_tail = ("\n" + "\n".join(event_notes)) if event_notes else ""
     if not winners:
         if tally:
             return style.ok(
@@ -697,6 +781,12 @@ def _build_close_voting_summary(
         w = winners[0]
         votes_str = _votes_phrase(w[6])
         tied = w[0] in tied_winners
+        dinfo = (duration_info or {}).get(w[0])
+        dur_suffix = ""
+        if dinfo:
+            hrs = dinfo.get("estimated_hours")
+            hrs_txt = f", ~{_format_duration_hours(hrs)}" if hrs else ""
+            dur_suffix = f"\n📅 Duration: **{dinfo['duration_days']} days**{hrs_txt}"
         if w[1] in promoted_pool_ids:
             pid = promoted_pool_ids[w[1]]
             if tied:
@@ -704,11 +794,11 @@ def _build_close_voting_summary(
                     f"{kind_label} voting closed for **{period_label}**. "
                     f"Tied at {votes_str}; **{w[2]}** wins as the earliest "
                     f"nomination (pool entry **#{pid}**)."
-                )
+                ) + dur_suffix + extra_tail
             return style.ok(
                 f"**{w[2]}** wins the {cycle_kind} vote for "
                 f"**{period_label}** ({votes_str}, pool entry **#{pid}**)."
-            )
+            ) + dur_suffix + extra_tail
         return style.info(
             f"**{w[2]}** ({votes_str}) won the {cycle_kind} vote for "
             f"**{period_label}**, but its pool entry was removed before "
@@ -719,10 +809,12 @@ def _build_close_voting_summary(
     for w in winners:
         votes_str = _votes_phrase(w[6])
         tie_note = ", earliest of a tie" if w[0] in tied_winners else ""
+        dinfo = (duration_info or {}).get(w[0])
+        dur_bit = f", {dinfo['duration_days']}d" if dinfo else ""
         if w[1] in promoted_pool_ids:
             parts.append(
                 f"**{w[2]}** ({votes_str}, pool entry "
-                f"**#{promoted_pool_ids[w[1]]}**{tie_note})"
+                f"**#{promoted_pool_ids[w[1]]}**{dur_bit}{tie_note})"
             )
         else:
             parts.append(
@@ -731,7 +823,7 @@ def _build_close_voting_summary(
     return style.ok(
         f"Winners of the {cycle_kind} vote for **{period_label}**: "
         + ", ".join(parts)
-    )
+    ) + extra_tail
 
 
 class VoteView(discord.ui.View):
@@ -1480,15 +1572,21 @@ def _parse_duration_to_seconds(value: str) -> Optional[int]:
 async def _fetch_panel_state(bot, guild_id: int) -> dict:
     """Snapshot the state needed to render the admin dashboard.
 
-    Pulls both monthly + seasonal active cycles (one of each is allowed
-    per guild) and guild-level defaults in parallel-ish form. The
-    settings row may be NULL on first invocation; fall back to None.
+    Pulls the active group-read cycle alongside any lingering legacy
+    monthly/seasonal active cycles and guild-level defaults.
     """
+    group_read = await _active_cycle(bot, guild_id, GROUP_READ_KIND)
     monthly = await _active_cycle(bot, guild_id, "monthly")
     seasonal = await _active_cycle(bot, guild_id, "seasonal")
     settings = await bot.GET_ONE(DatabaseQueries.GET_GUILD_SETTINGS, (guild_id,))
+    duration_override = None
+    if group_read is not None:
+        ov_row = await bot.GET_ONE(DatabaseQueries.GET_CYCLE_DURATION_OVERRIDE, (group_read[CYCLE_ID],))
+        duration_override = ov_row[0] if ov_row else None
     return {
         "guild_id": guild_id,
+        GROUP_READ_KIND: group_read,
+        "group_read_duration_override": duration_override,
         "monthly": monthly,
         "seasonal": seasonal,
         "default_voting_role_id": settings[1] if settings else None,
@@ -1500,7 +1598,12 @@ async def _build_panel_text(bot, state: dict) -> str:
     """Render the main panel's status block from a state dict."""
     sep = style.SEP
     lines = ["🛠️ **Voting dashboard**", ""]
-    for kind in ("monthly", "seasonal"):
+    kinds_to_show = [GROUP_READ_KIND]
+    for legacy_kind in ("monthly", "seasonal"):
+        if state.get(legacy_kind) is not None:
+            kinds_to_show.append(legacy_kind)
+
+    for kind in kinds_to_show:
         kind_label = _kind_label(kind)
         cycle = state[kind]
         if cycle is None:
@@ -1519,6 +1622,9 @@ async def _build_panel_text(bot, state: dict) -> str:
             f"voting open for **{period_label}**",
             style.plural(len(nominees), "nominee"),
         ]
+        if kind == GROUP_READ_KIND:
+            ov = state.get("group_read_duration_override")
+            bits.append(f"{ov}d override" if ov else "auto duration (vn-window-2)")
         if cycle[CYCLE_MESSAGE_ID] is None:
             bits.append("vote message **not posted yet**")
         else:
@@ -1571,31 +1677,38 @@ class VotingAdminPanelView(discord.ui.View):
     def _build_buttons(self) -> None:
         """Populate the view's children based on ``self.state``."""
         self.clear_items()
-        # Disambiguate kind in button labels only when BOTH kinds are
-        # active. Single-kind setups (almost everyone) get terse labels.
-        both_active = (
-            self.state["monthly"] is not None
-            and self.state["seasonal"] is not None
-        )
+        active_kinds = [
+            k for k in (GROUP_READ_KIND, "monthly", "seasonal")
+            if self.state.get(k) is not None
+        ]
+        multi_active = len(active_kinds) > 1
+
+        gr_cycle = self.state.get(GROUP_READ_KIND)
+        if gr_cycle is None:
+            self.add_item(_OpenVotingButton(self, GROUP_READ_KIND))
+        elif gr_cycle[CYCLE_PHASE] == "voting":
+            suffix = f" {GROUP_READ_KIND}" if multi_active else ""
+            posted = gr_cycle[CYCLE_MESSAGE_ID] is not None
+            self.add_item(_PostMessageButton(self, GROUP_READ_KIND, suffix, posted))
+            if posted:
+                self.add_item(_CloseVotingButton(self, GROUP_READ_KIND, suffix))
+            self.add_item(_CancelVotingButton(self, GROUP_READ_KIND, suffix))
+            self.add_item(_ManageVotesAdminButton(self, GROUP_READ_KIND, suffix))
+
+        # Allow admins to finish or cancel any in-flight legacy monthly/seasonal cycles,
+        # without offering buttons to open new monthly/seasonal votes.
         for kind in ("monthly", "seasonal"):
-            cycle = self.state[kind]
-            kind_suffix = f" {kind}" if both_active else ""
-            if cycle is None:
-                self.add_item(_OpenVotingButton(self, kind))
+            cycle = self.state.get(kind)
+            if cycle is None or cycle[CYCLE_PHASE] != "voting":
                 continue
-            if cycle[CYCLE_PHASE] != "voting":
-                # Closed/legacy phase — nothing actionable from the panel.
-                continue
-            # Post is always available during voting phase. First click
-            # publishes the menu; subsequent clicks repost it in the current
-            # channel (the helper edits the old message to redirect users).
+            kind_suffix = f" {kind}"
             posted = cycle[CYCLE_MESSAGE_ID] is not None
             self.add_item(_PostMessageButton(self, kind, kind_suffix, posted))
             if posted:
                 self.add_item(_CloseVotingButton(self, kind, kind_suffix))
             self.add_item(_CancelVotingButton(self, kind, kind_suffix))
-            # Per-vote moderation surface (admin troll-vote removal).
             self.add_item(_ManageVotesAdminButton(self, kind, kind_suffix))
+
         self.add_item(_RefreshButton(self))
         self.add_item(_ReopenVotingButton(self))
         self.add_item(_SettingsButton(self))
@@ -1616,12 +1729,13 @@ class VotingAdminPanelView(discord.ui.View):
 
 
 class _OpenVotingButton(discord.ui.Button):
-    """Opens the modal collecting target_month / mode / winners / duration."""
+    """Opens the modal collecting mode / winners / vote timer / optional duration override."""
 
     def __init__(self, panel: VotingAdminPanelView, kind: str):
+        label_kind = "group read" if kind == GROUP_READ_KIND else kind
         super().__init__(
             style=discord.ButtonStyle.primary,
-            label=f"Open {kind} voting",
+            label=f"Open {label_kind} voting",
             emoji="🗳️",
         )
         self.panel = panel
@@ -1753,32 +1867,38 @@ class _ReopenVotingButton(discord.ui.Button):
 
 
 class OpenVotingModal(discord.ui.Modal):
-    """Modal collecting the four inputs needed to open a voting cycle.
+    """Modal collecting inputs needed to open a voting cycle.
 
-    Cycle ``kind`` is fixed by the panel button (one button per kind),
-    so the modal doesn't ask. ``vote_ui`` and ``allowed_role_id`` come
-    from the guild's defaults rather than being per-cycle prompts —
-    those settings live in the Settings sub-panel instead.
-
-    For seasonal cycles, the modal accepts any month within the season;
-    the on_submit handler derives ``(season, year)`` from it before
-    calling the helper.
+    For ``kind='group_read'``, asks for choice mode, winner count, auto-close
+    vote timer, and optional group-read duration days override (blank = auto
+    via ``vn-window-2``).
     """
 
-    def __init__(self, panel: VotingAdminPanelView, kind: str):
-        kind_label = "monthly" if kind == "monthly" else "seasonal"
+    def __init__(self, panel: VotingAdminPanelView, kind: str = GROUP_READ_KIND):
+        if kind == GROUP_READ_KIND:
+            kind_label = "group read"
+        elif kind == "monthly":
+            kind_label = "monthly"
+        else:
+            kind_label = "seasonal"
         super().__init__(title=f"Open {kind_label} voting", timeout=600)
         self.panel = panel
         self.kind = kind
 
-        next_default = _next_month(get_current_month())
-        self.target_month_input = discord.ui.TextInput(
-            label="Target month (YYYY-MM)",
-            placeholder=f"e.g. {next_default}",
-            default=next_default,
-            required=True,
-            max_length=7,
-        )
+        self.target_month_input: Optional[discord.ui.TextInput] = None
+        self.read_duration_input: Optional[discord.ui.TextInput] = None
+
+        if kind != GROUP_READ_KIND:
+            next_default = _next_month(get_current_month())
+            self.target_month_input = discord.ui.TextInput(
+                label="Target month (YYYY-MM)",
+                placeholder=f"e.g. {next_default}",
+                default=next_default,
+                required=True,
+                max_length=7,
+            )
+            self.add_item(self.target_month_input)
+
         self.choice_mode_input = discord.ui.TextInput(
             label="Choice mode (single or multi)",
             placeholder="single = one vote per user · multi = pick several",
@@ -1800,24 +1920,21 @@ class OpenVotingModal(discord.ui.Modal):
             required=True,
             max_length=8,
         )
-        self.add_item(self.target_month_input)
         self.add_item(self.choice_mode_input)
         self.add_item(self.winner_count_input)
         self.add_item(self.duration_input)
 
-    async def on_submit(self, interaction: discord.Interaction):
-        # Validate input fields BEFORE deferring so a validation error can
-        # respond with an ephemeral send_message that doesn't disturb the
-        # parent panel. Once we defer (DeferredUpdateMessage path), the
-        # interaction's "original response" becomes the panel itself.
-        try:
-            target = (self.target_month_input.value or "").strip()
-            if not validate_month_format(target):
-                raise ValidationError(
-                    "bad month",
-                    "Target month must be `YYYY-MM`.",
-                )
+        if kind == GROUP_READ_KIND:
+            self.read_duration_input = discord.ui.TextInput(
+                label="Read days override (blank = auto)",
+                placeholder="Blank uses vn-window-2 estimator (1-365 days)",
+                required=False,
+                max_length=3,
+            )
+            self.add_item(self.read_duration_input)
 
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
             mode_raw = (self.choice_mode_input.value or "").strip().lower()
             if mode_raw in ("single", "s", "one"):
                 choice_mode = "single"
@@ -1843,10 +1960,6 @@ class OpenVotingModal(discord.ui.Modal):
                     "Winner count must be between 1 and 10.",
                 )
 
-            # Free-form duration: integer + optional unit suffix.
-            # Bare integers fall back to hours for back-compat; explicit
-            # 's' / 'm' / 'h' / 'd' / 'w' all supported (s+m mainly for
-            # testing — auto-close polls every 60s).
             raw_duration = (self.duration_input.value or "").strip()
             if raw_duration.lower() in ("", "0", "none"):
                 duration_token: Optional[str] = None
@@ -1866,35 +1979,53 @@ class OpenVotingModal(discord.ui.Modal):
                     )
                 duration_token = raw_duration
 
-            # For seasonal cycles, derive (season, year) from target_month
-            # — _open_voting requires those args explicitly and ignores
-            # target_month for kind='seasonal'.
-            if self.kind == "seasonal":
-                year_int = int(target[:4])
-                month_int = int(target[5:7])
-                try:
-                    season_name = month_to_season_name(month_int)
-                except ValueError:
+            read_duration_days: Optional[int] = None
+            if self.read_duration_input is not None:
+                raw_read_days = (self.read_duration_input.value or "").strip()
+                if raw_read_days:
+                    try:
+                        read_duration_days = int(raw_read_days)
+                    except ValueError:
+                        raise ValidationError(
+                            "bad read_duration_days",
+                            "Read days override must be a whole number (1-365) or blank.",
+                        )
+                    if read_duration_days < 1 or read_duration_days > 365:
+                        raise ValidationError(
+                            "bad read_duration_days",
+                            "Read days override must be between 1 and 365.",
+                        )
+
+            season_arg: Optional[str] = None
+            year_arg: Optional[int] = None
+            target_month_arg: Optional[str] = None
+            if self.kind != GROUP_READ_KIND:
+                target = (self.target_month_input.value or "").strip() if self.target_month_input else ""
+                if not validate_month_format(target):
                     raise ValidationError(
                         "bad month",
-                        "Target month must be a valid calendar month.",
+                        "Target month must be `YYYY-MM`.",
                     )
-                season_arg: Optional[str] = season_name
-                year_arg: Optional[int] = year_int
-                target_month_arg: Optional[str] = None
-            else:
-                season_arg = None
-                year_arg = None
-                target_month_arg = target
+                if self.kind == "seasonal":
+                    year_int = int(target[:4])
+                    month_int = int(target[5:7])
+                    try:
+                        season_name = month_to_season_name(month_int)
+                    except ValueError:
+                        raise ValidationError(
+                            "bad month",
+                            "Target month must be a valid calendar month.",
+                        )
+                    season_arg = season_name
+                    year_arg = year_int
+                else:
+                    target_month_arg = target
         except ValidationError as e:
             await interaction.response.send_message(
                 style.error(e.user_message), ephemeral=True,
             )
             return
 
-        # Inputs valid — defer with thinking=False so the response is a
-        # DeferredUpdateMessage tied to the parent panel; followups can
-        # still send ephemeral confirmations independently.
         await interaction.response.defer()
 
         try:
@@ -1907,16 +2038,15 @@ class OpenVotingModal(discord.ui.Modal):
                 season=season_arg,
                 year=year_arg,
                 duration=duration_token,
-                vote_ui=None,         # sourced from guild defaults inside helper
-                allowed_role_id=None,  # ditto
+                read_duration_days=read_duration_days,
+                vote_ui=None,
+                allowed_role_id=None,
             )
         except ValidationError as e:
             await send_error(interaction, style.error(e.user_message))
         except Exception:  # noqa: BLE001
             _log.exception("OpenVotingModal submit failed")
             await send_error(interaction, style.error("Couldn't open voting. Check the bot logs for details."))
-        # Always refresh the panel — _open_voting may have created a
-        # cycle-then-rolled-back (no nominees) or partially mutated state.
         await self.panel.refresh(interaction)
 
 
@@ -2835,29 +2965,28 @@ class VNCycleCog(commands.Cog):
 
     # ---------------- action handlers ----------------
 
-    async def _open_voting(self, interaction, *, kind, choice_mode, winner_count,
-                           target_month=None, season=None, year=None,
-                           duration=None, vote_ui=None, allowed_role_id=None, **_):
+    async def _open_voting(self, interaction, *, kind=GROUP_READ_KIND, choice_mode="single",
+                           winner_count=1, target_month=None, season=None, year=None,
+                           duration=None, read_duration_days: Optional[int] = None,
+                           vote_ui=None, allowed_role_id=None, **_):
         """Create a fresh voting cycle and sweep the existing
-        status='nominated' VNs for the target month into it as the
+        status='nominated' VNs for the cycle into it as the
         candidate pool.
-
-        Nominations are not cycle-scoped — users `/nominate` any time,
-        rows accumulate with status='nominated', and Open voting is what
-        actually creates a cycle and gathers the candidates.
         """
         guild_id = interaction.guild.id
         existing = await _active_cycle(self.bot, guild_id, kind)
         if existing:
             raise ValidationError(
                 "active cycle already exists",
-                f"A {kind} vote for **{_cycle_period_label(existing)}** is "
-                "already running. Close or cancel it before starting a new "
-                "one. Monthly and seasonal votes can run at the same time.",
+                f"A {_kind_label(kind).lower()} vote for **{_cycle_period_label(existing)}** is "
+                "already running. Close or cancel it before starting a new one.",
             )
 
-        # Resolve target_month + target_end_month from the kind-specific inputs.
-        if kind == "seasonal":
+        if kind == GROUP_READ_KIND:
+            target = GROUP_READ_PERIOD_SENTINEL
+            target_end = GROUP_READ_PERIOD_SENTINEL
+            period_label = "Group Read"
+        elif kind == "seasonal":
             if not season:
                 raise ValidationError(
                     "season required",
@@ -2990,6 +3119,11 @@ class VNCycleCog(commands.Cog):
                  closes_at_iso, vote_ui_value, allowed_role_id,
                  cycle_id),
             )
+            if kind == GROUP_READ_KIND and read_duration_days is not None:
+                await db.execute(
+                    DatabaseQueries.SET_CYCLE_DURATION_OVERRIDE,
+                    (int(read_duration_days), cycle_id),
+                )
             await db.commit()
 
         # Schedule the exact-time close. Polling loop is the recovery
@@ -3002,6 +3136,12 @@ class VNCycleCog(commands.Cog):
             _mode_text(choice_mode, winner_count).lower(),
             style.plural(winner_count, "winner"),
         ]
+        if kind == GROUP_READ_KIND:
+            details.append(
+                f"{read_duration_days}d read window"
+                if read_duration_days is not None
+                else "auto read window (vn-window-2)"
+            )
         if closes_at_iso:
             details.append(f"closes {_format_closes_at_relative(closes_at_iso)}")
         if allowed_role_id:
@@ -3249,16 +3389,65 @@ class VNCycleCog(commands.Cog):
         cycle_kind = cycle[CYCLE_KIND] or "monthly"
         period_label = await cycle_period_label_with_season(self.bot, cycle)
 
-        # All cycle-state writes happen up front in a single transaction so
-        # promotion and cycle-close land together — a crash mid-render after
-        # a partial promote no longer leaves the cycle stuck open with some
-        # nominations already flipped to 'monthly'/'seasonal'.
-        # winner row shape from TALLY_VOTES: (nomination_id, vndb_id, title, ...).
-        # The first column is the nomination_id which is the vn_titles.id.
-        statements: list[tuple[str, tuple]] = [
-            (DatabaseQueries.PROMOTE_NOMINATION_TO_PICK, (cycle_kind, w[0]))
-            for w in winners
-        ]
+        duration_info: dict[int, dict] = {}
+        event_notes: list[str] = []
+        statements: list[tuple[str, tuple]] = []
+
+        if cycle_kind == GROUP_READ_KIND and winners:
+            ov_row = await self.bot.GET_ONE(
+                DatabaseQueries.GET_CYCLE_DURATION_OVERRIDE, (cycle[CYCLE_ID],),
+            )
+            override_days = int(ov_row[0]) if (ov_row and ov_row[0]) else None
+            now_utc = datetime.now(timezone.utc)
+
+            for w in winners:
+                nom_id, vndb_id, w_title = w[0], w[1], w[2]
+                estimated_hours: Optional[float] = None
+                est_days = _DEFAULT_GROUP_READ_DAYS
+                try:
+                    estimate, _signals = await estimate_vn_duration(self.bot, vndb_id)
+                    if estimate and estimate.server_hours and estimate.server_hours > 0:
+                        estimated_hours = round(float(estimate.server_hours), 2)
+                    if estimate and estimate.days and estimate.days > 0:
+                        est_days = int(estimate.days)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("vn_duration estimate failed for %s: %s", vndb_id, exc)
+
+                dur_days = override_days or est_days
+                start_dt = now_utc
+                end_dt = start_dt + timedelta(days=dur_days)
+                start_month_str = start_dt.strftime("%Y-%m")
+                end_month_str = end_dt.strftime("%Y-%m")
+
+                duration_info[nom_id] = {
+                    "vndb_id": vndb_id,
+                    "title": w_title,
+                    "duration_days": dur_days,
+                    "estimated_hours": estimated_hours,
+                    "start_dt": start_dt,
+                    "end_dt": end_dt,
+                    "event_url": None,
+                }
+                statements.append((
+                    DatabaseQueries.PROMOTE_NOMINATION_TO_GROUP_READ,
+                    (
+                        cycle_kind,
+                        start_month_str,
+                        end_month_str,
+                        start_dt.isoformat(),
+                        end_dt.isoformat(),
+                        dur_days,
+                        estimated_hours,
+                        None,
+                        nom_id,
+                    ),
+                ))
+        else:
+            statements.extend(
+                (DatabaseQueries.PROMOTE_NOMINATION_TO_PICK, (cycle_kind, w[0]))
+                for w in winners
+            )
+
         statements.append((DatabaseQueries.CLOSE_CYCLE, (cycle[CYCLE_ID],)))
         _log.info(
             "close_voting: cycle=%s kind=%s guild=%s promoting nominations=%s",
@@ -3274,11 +3463,7 @@ class VNCycleCog(commands.Cog):
             )
             raise
 
-        # Verify each winner row actually flipped status. PROMOTE_NOMINATION_TO_PICK
-        # is an UPDATE; SQLite UPDATE with no matching row succeeds silently —
-        # so an admin /manage_pool action:remove that ran during voting could
-        # have deleted the row and we'd close "successfully" without promotion.
-        # We don't reverse the close, but we surface the gap loudly.
+        # Verify each winner row actually flipped status.
         for w in winners:
             row = await self.bot.GET_ONE(
                 "SELECT status FROM vn_titles WHERE id = ?", (w[0],)
@@ -3294,6 +3479,33 @@ class VNCycleCog(commands.Cog):
             "close_voting: cycle=%s promoted=%d expected=%d",
             cycle[CYCLE_ID], len(promoted_pool_ids), len(winners),
         )
+
+        # Create Discord Scheduled Events for successful group-read votes.
+        if cycle_kind == GROUP_READ_KIND and promoted_pool_ids:
+            guild_obj = (interaction.guild if interaction is not None else None) or self.bot.get_guild(guild_id)
+            for w in winners:
+                nom_id, vndb_id = w[0], w[1]
+                if vndb_id not in promoted_pool_ids or nom_id not in duration_info:
+                    continue
+                dinfo = duration_info[nom_id]
+                event, ev_err = await _create_group_read_event(
+                    guild_obj,
+                    dinfo["title"],
+                    vndb_id,
+                    dinfo["start_dt"],
+                    dinfo["end_dt"],
+                    dinfo["duration_days"],
+                    dinfo["estimated_hours"],
+                )
+                if event is not None:
+                    ev_id = str(event.id)
+                    dinfo["event_url"] = getattr(event, "url", None)
+                    await self.bot.RUN(DatabaseQueries.SET_VN_TITLE_EVENT_ID, (ev_id, nom_id))
+                    await self.bot.RUN(DatabaseQueries.SET_CYCLE_EVENT_ID, (ev_id, cycle[CYCLE_ID]))
+                    ev_link = dinfo["event_url"] or f"Event `{ev_id}`"
+                    event_notes.append(f"📅 Scheduled event created: {ev_link}")
+                elif ev_err:
+                    event_notes.append(f"⚠️ {ev_err}")
 
         # Cross-cog cache invalidation. The /season_overview cache lives on
         # VNTitleManagement; vote close mutates vn_titles.status without going
@@ -3351,9 +3563,28 @@ class VNCycleCog(commands.Cog):
                         _mode_text(
                             cycle[CYCLE_CHOICE_MODE] or "single", winner_count,
                         ),
+                    ]
+                    if cycle_kind == GROUP_READ_KIND and winners:
+                        for w in winners:
+                            dinfo = duration_info.get(w[0])
+                            if not dinfo:
+                                continue
+                            s_ts = int(dinfo["start_dt"].timestamp())
+                            e_ts = int(dinfo["end_dt"].timestamp())
+                            hrs_txt = (
+                                f" · ~{_format_duration_hours(dinfo['estimated_hours'])}"
+                                if dinfo.get("estimated_hours") else ""
+                            )
+                            closed_lines.append(
+                                f"📅 **Group read window:** **{dinfo['duration_days']} days** "
+                                f"(<t:{s_ts}:D> → <t:{e_ts}:D>{hrs_txt})"
+                            )
+                        for note in event_notes:
+                            closed_lines.append(note)
+                    closed_lines.extend([
                         "",
                         f"**Standings**{style.SEP}{_votes_phrase(total_votes)}",
-                    ]
+                    ])
                     # Letters stay in nomination order so they match what
                     # voters saw on the live message; the standings then
                     # re-sort by votes. `tally` already arrives votes DESC,
@@ -3494,6 +3725,8 @@ class VNCycleCog(commands.Cog):
                 _build_close_voting_summary(
                     cycle_kind, period_label, winners, promoted_pool_ids,
                     tally=tally,
+                    duration_info=duration_info,
+                    event_notes=event_notes,
                 ),
                 ephemeral=True,
             )
@@ -3586,22 +3819,41 @@ class VNCycleCog(commands.Cog):
             "reopen_voting: cycle=%s kind=%s guild=%s period=%s..%s — demoting picks + re-sweeping nominations",
             cycle_id, kind, guild_id, target_month, target_end_month,
         )
-        await self.bot.RUN_TRANSACTION([
-            (DatabaseQueries.REOPEN_CYCLE, (cycle_id,)),
-            (
-                DatabaseQueries.DELETE_REDUNDANT_NOMINATIONS_FOR_REOPEN,
-                (target_month, target_end_month, guild_id,
-                 target_month, target_end_month, guild_id),
-            ),
-            (
-                DatabaseQueries.DEMOTE_PERIOD_PICKS_TO_NOMINATIONS,
-                (target_month, target_end_month, guild_id),
-            ),
-            (
-                DatabaseQueries.SWEEP_NOMINATIONS_TO_CYCLE,
-                (cycle_id, target_month, target_end_month, guild_id),
-            ),
-        ])
+        if kind == GROUP_READ_KIND:
+            ev_rows = await self.bot.GET(DatabaseQueries.GET_CYCLE_WINNER_EVENTS, (cycle_id,))
+            guild_obj = interaction.guild if interaction is not None else self.bot.get_guild(guild_id)
+            for _row_id, ev_id in ev_rows:
+                await _delete_group_read_event(guild_obj, ev_id)
+            await self.bot.RUN_TRANSACTION([
+                (DatabaseQueries.REOPEN_CYCLE, (cycle_id,)),
+                (DatabaseQueries.SET_CYCLE_EVENT_ID, (None, cycle_id)),
+                (
+                    DatabaseQueries.DELETE_REDUNDANT_GROUP_READ_NOMS_FOR_REOPEN,
+                    (guild_id, cycle_id),
+                ),
+                (DatabaseQueries.DEMOTE_GROUP_READ_CYCLE_PICKS, (cycle_id,)),
+                (
+                    DatabaseQueries.SWEEP_NOMINATIONS_TO_CYCLE,
+                    (cycle_id, GROUP_READ_PERIOD_SENTINEL, GROUP_READ_PERIOD_SENTINEL, guild_id),
+                ),
+            ])
+        else:
+            await self.bot.RUN_TRANSACTION([
+                (DatabaseQueries.REOPEN_CYCLE, (cycle_id,)),
+                (
+                    DatabaseQueries.DELETE_REDUNDANT_NOMINATIONS_FOR_REOPEN,
+                    (target_month, target_end_month, guild_id,
+                     target_month, target_end_month, guild_id),
+                ),
+                (
+                    DatabaseQueries.DEMOTE_PERIOD_PICKS_TO_NOMINATIONS,
+                    (target_month, target_end_month, guild_id),
+                ),
+                (
+                    DatabaseQueries.SWEEP_NOMINATIONS_TO_CYCLE,
+                    (cycle_id, target_month, target_end_month, guild_id),
+                ),
+            ])
 
         # Cross-cog cache invalidation: demoting picks back to nominations
         # removes them from /season_overview's source set. Same reasoning as
@@ -3858,39 +4110,26 @@ class VNCycleCog(commands.Cog):
             f"**{period_label}** (**{theme_label}**):\n{reasons}",
         )
 
-    @app_commands.command(name="nominate", description="Nominate a VN for an upcoming monthly/seasonal vote.")
+    @app_commands.command(name="nominate", description="Nominate a VN for the next group read vote.")
     @app_commands.describe(
         title="Search for a VN by title (type at least 2 characters).",
-        status="Which vote status to nominate for (default: monthly).",
-        target_month="YYYY-MM target month (default: next month for monthly / next season for seasonal).",
     )
-    @app_commands.choices(status=CYCLE_KIND_CHOICES)
     @app_commands.autocomplete(
         title=vn_autocomplete,
-        target_month=month_picker_future_autocomplete,
     )
     @app_commands.guild_only()
     async def nominate(
         self,
         interaction: discord.Interaction,
         title: str,
-        status: Optional[app_commands.Choice[str]] = None,
-        target_month: Optional[str] = None,
     ):
-        """Decoupled-from-cycle /nominate. Creates a status='nominated'
-        vn_titles row for the chosen target month with cycle_id=NULL —
-        Open voting later sweeps it (and any siblings) onto the cycle.
+        """Decoupled-from-cycle /nominate for group reads. Creates a
+        status='nominated' vn_titles row with start_month/end_month='group_read'
+        and cycle_id=NULL — Open voting later sweeps it onto the cycle.
         """
         await interaction.response.defer(ephemeral=True)
 
-        # Nominations follow the same "default voting role" gate as
-        # casting votes — a guild restricting voting to a specific role
-        # implicitly restricts who can put VNs in front of that role
-        # for a vote. Per-cycle role overrides only exist at cycle-open
-        # time and don't apply to nominations (which are submitted
-        # pre-cycle), so we read straight from guild_settings. NULL or
-        # missing row means "no gate" (matches voting's zero-config
-        # behaviour).
+        # Nominations follow the same "default voting role" gate as casting votes.
         settings_row = await self.bot.GET_ONE(
             DatabaseQueries.GET_GUILD_SETTINGS, (interaction.guild.id,),
         )
@@ -3911,97 +4150,22 @@ class VNCycleCog(commands.Cog):
                 )
                 return
 
-        # `kind_value` is the underlying cycle 'kind' (monthly|seasonal) —
-        # the slash param is exposed as `status` for user-facing
-        # consistency, but the column on vn_cycles is still called `kind`.
-        kind_value = status.value if status else "monthly"
-        # Back-compat for the kind→status rename: if the user's Discord
-        # client still has the pre-rename slash schema cached, their
-        # selection lands in interaction.data under the legacy `kind`
-        # option name and our `status` arg is None. Recover the value
-        # so a transition-period invocation isn't silently downgraded
-        # to monthly. Drops to dead code once Discord propagates the
-        # new schema everywhere.
-        if status is None and interaction.data:
-            for opt in (interaction.data.get('options') or []):
-                if opt.get('name') == 'kind' and opt.get('value'):
-                    legacy_value = str(opt['value']).strip().lower()
-                    if legacy_value in ('monthly', 'seasonal'):
-                        kind_value = legacy_value
-                    break
+        kind_value = GROUP_READ_KIND
+        start_month = GROUP_READ_PERIOD_SENTINEL
+        end_month = GROUP_READ_PERIOD_SENTINEL
+        period_label = "Group Read"
 
         try:
-            # Resolve target window. Monthly = single month, defaults to
-            # next calendar month. Seasonal = 3-month range; default is
-            # the *next* season (fall-through via _next_month would land
-            # mid-current-season for most calendar months, which is the
-            # opposite of what users expect — they want the upcoming vote).
-            if kind_value == "seasonal":
-                if target_month:
-                    if not validate_month_format(target_month):
-                        raise ValidationError(
-                            f"bad month {target_month!r}",
-                            "Target month must be `YYYY-MM`.",
-                        )
-                    year_int = int(target_month[:4])
-                    month_int = int(target_month[5:7])
-                    try:
-                        season_name = month_to_season_name(month_int)
-                    except ValueError:
-                        raise ValidationError(
-                            "bad month",
-                            "Target month must be a real calendar month.",
-                        )
-                else:
-                    cur_season, cur_year = current_anime_season()
-                    year_int, season_name = next_season(cur_year, cur_season)
-                months = season_to_months(season_name, year_int)
-                start_month = months[0]
-                end_month = months[-1]
-            else:
-                target = target_month or _next_month(get_current_month())
-                if not validate_month_format(target):
-                    raise ValidationError(
-                        f"bad month {target!r}",
-                        "Target month must be `YYYY-MM`.",
-                    )
-                start_month = target
-                end_month = target
-
-            if kind_value == "seasonal":
-                period_label = await format_season_label(
-                    self.bot, year_int, season_name,
-                )
-            else:
-                period_label = _month_label(start_month)
-
-            # Reject when an active voting cycle of the SAME KIND as the
-            # user's nomination overlaps the target period. Without this
-            # guard, /nominate silently accepts a nom during an in-progress
-            # vote of the same series and the user gets a "✅ nominated"
-            # confirmation even though their pick won't be in the running
-            # (the sweep already ran at cycle-open time and doesn't re-run
-            # on /nominate). Cross-kind overlap is fine — monthly + seasonal
-            # voting tracks are independent.
-            active_overlap = await self.bot.GET_ONE(
-                DatabaseQueries.GET_ACTIVE_VOTING_OVERLAPPING_MONTH,
-                (interaction.guild.id, kind_value, end_month, start_month),
-            )
-            if active_overlap:
+            active_gr = await _active_cycle(self.bot, interaction.guild.id, GROUP_READ_KIND)
+            if active_gr and active_gr[CYCLE_PHASE] == "voting":
                 raise ValidationError(
                     "vote in progress",
-                    f"The {kind_value} vote for **{period_label}** is already "
-                    "running, and its ballot was set when voting opened. Wait "
-                    "for it to close before nominating for that period.",
+                    "The **Group Read** vote is already running, and its ballot "
+                    "was set when voting opened. Wait for it to close before "
+                    "nominating for the next round.",
                 )
 
-            # Look up any existing nomination for this user + EXACT
-            # period (start, end). Exact match instead of "any nom
-            # containing start_month" so monthly and seasonal lanes
-            # stay independent. The active-vote guard above already
-            # rejected anything tied to an in-progress cycle, so
-            # anything we find here is safe to update in place
-            # (or no-op if it's the same VN).
+            # Look up any existing pending nomination for this user in Group Read.
             existing = await self.bot.GET_ONE(
                 DatabaseQueries.GET_USER_NOM_IN_MONTH_WITH_CYCLE,
                 (interaction.user.id, start_month, end_month, interaction.guild.id),
@@ -4025,30 +4189,26 @@ class VNCycleCog(commands.Cog):
 
             display_title = vn_info.title_ja or vn_info.title_en or vndb_id
 
-            # Themed-nomination gate. A manager may have declared a theme for
-            # this exact period (kind + window). The theme is evaluated for
-            # everyone, including the managers who author it: a rule nobody
-            # can see themselves hit is a rule nobody can test. Managers are
-            # not blocked by the outcome (they can pool-add off-theme via
-            # /manage_pool anyway), they get it back as a warning on the
-            # confirmation. Strict guild scoping: a theme in one server never
-            # gates another. Only new nominations are checked; anything
-            # already in the pool is untouched.
             theme_warning = await self._check_nomination_theme(
                 interaction, kind_value, start_month, end_month,
                 vndb_id, vn_info, display_title, period_label,
             )
 
-            # Block nominating a VN that is already in the pool for the SAME
-            # exact period, whether as a pending nomination OR an already
-            # decided pick (monthly/seasonal/special). The per-user `existing`
-            # lookup above only sees this user's own pending nomination, so it
-            # misses both a second user nominating the same VN and a VN that
-            # already won (or was admin-set as) the pick for the period. Skip
-            # when the only match is this user's own pending row (the same-VN
-            # re-run no-op / own-nomination swap handled below; that row is
-            # always 'nominated', never a pick). Exact-period match keeps
-            # monthly and seasonal lanes independent.
+            # Block nominating a VN that is currently an active group read.
+            now_iso = datetime.now(timezone.utc).isoformat()
+            active_pick = await self.bot.GET_ONE(
+                "SELECT id FROM vn_titles WHERE vndb_id = ? AND status = 'group_read' "
+                "AND (guild_id IS NULL OR guild_id = ?) AND end_date >= ? LIMIT 1",
+                (vndb_id, interaction.guild.id, now_iso),
+            )
+            if active_pick:
+                raise ValidationError(
+                    "already a pick",
+                    f"**{display_title}** is already the active group read "
+                    f"(pool entry **#{active_pick[0]}**), so there's no need to "
+                    "nominate it again.",
+                )
+
             existing_id_for_period = existing[0] if existing else None
             pool_dup = await self.bot.GET_ONE(
                 DatabaseQueries.GET_POOL_ENTRY_BY_VN_AND_PERIOD,
@@ -4075,8 +4235,6 @@ class VNCycleCog(commands.Cog):
                 existing_id, existing_vndb_id, _, _ = existing
                 pool_id = existing_id
                 if existing_vndb_id == vndb_id:
-                    # Same VN as before — friendly no-op so re-running the
-                    # exact same command isn't an error.
                     await interaction.followup.send(
                         style.info(
                             f"You've already nominated **{display_title}** for "
@@ -4085,9 +4243,6 @@ class VNCycleCog(commands.Cog):
                         ),
                     )
                     return
-                # Re-point the existing row at the new VN. cycle_id stays
-                # whatever it was (NULL, or pointing at a closed cycle that
-                # the next Open voting will overwrite via SWEEP).
                 await self.bot.RUN(
                     DatabaseQueries.UPDATE_NOMINATION_VN,
                     (vndb_id, display_title, existing_id),
@@ -4095,9 +4250,6 @@ class VNCycleCog(commands.Cog):
                 await cache_user(self.bot, interaction.user)
                 update_mode = True
             else:
-                # cycle_id stays NULL — nominations are unattached until
-                # Open voting sweeps them onto a cycle. Points default to
-                # DEFAULT_MONTHLY_POINTS; admin can edit via /manage_pool.
                 pool_id = await self.bot.RUN_RETURNING_ID(
                     DatabaseQueries.INSERT_NOMINATION_AS_PICK,
                     (vndb_id, interaction.guild.id, start_month, end_month,
@@ -4105,13 +4257,6 @@ class VNCycleCog(commands.Cog):
                      interaction.user.id, display_title),
                 )
                 if not pool_id:
-                    # Race: a concurrent /nominate landed first (the same user
-                    # for the same period, or a different user nominating this
-                    # same VN) and a partial unique index made this INSERT a
-                    # no-op. Same UX as the SELECT-then-decide "already
-                    # nominated" path; the wording assumes the same-user case,
-                    # which is by far the likeliest since Discord serializes a
-                    # given user's interactions.
                     await interaction.followup.send(
                         style.info(
                             f"You've already nominated a VN for "
@@ -4138,6 +4283,18 @@ class VNCycleCog(commands.Cog):
             except Exception as e:  # noqa: BLE001
                 _log.debug("external ratings lookup failed for nominee %s: %s", vndb_id, e)
 
+            dur_line = ""
+            try:
+                est, _sig = await estimate_vn_duration(self.bot, vndb_id)
+                if est and est.days > 0:
+                    hrs_part = (
+                        f" (~{_format_duration_hours(est.server_hours)})"
+                        if est.server_hours and est.server_hours > 0 else ""
+                    )
+                    dur_line = f"\n📅 Estimated group read window: **{est.days} days**{hrs_part}"
+            except Exception as e:  # noqa: BLE001
+                _log.debug("duration preview failed for nominee %s: %s", vndb_id, e)
+
             embed = await EmbedBuilder.create_nominee_card_embed(
                 vn_info,
                 jiten_data=jiten_data,
@@ -4154,16 +4311,13 @@ class VNCycleCog(commands.Cog):
                 content = style.ok(
                     f"Your nomination for **{period_label}** is now "
                     f"**{display_title}** (pool entry **#{pool_id}**)."
-                )
+                ) + dur_line
             else:
                 content = style.ok(
                     f"Nominated **{display_title}** for **{period_label}** "
                     f"(pool entry **#{pool_id}**)."
-                )
+                ) + dur_line
             if theme_warning:
-                # One reason line per failed rule, each naming its tags, so the
-                # warning has no natural bound and shares the 2000-character
-                # message with the confirmation itself.
                 if len(theme_warning) > THEME_NOTE_CHARS:
                     theme_warning = theme_warning[:THEME_NOTE_CHARS - 1].rstrip() + "…"
                 content = (
@@ -4206,7 +4360,7 @@ class VNCycleCog(commands.Cog):
         try:
             guild_id = interaction.guild.id
             actives = []
-            for kind in ("monthly", "seasonal"):
+            for kind in (GROUP_READ_KIND, "monthly", "seasonal"):
                 cycle = await _active_cycle(self.bot, guild_id, kind)
                 if cycle and cycle[CYCLE_PHASE] == "voting":
                     actives.append(cycle)

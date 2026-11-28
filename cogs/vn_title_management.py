@@ -203,17 +203,19 @@ POOL_FILTER_CHOICES = [
 # Per-row emoji prefixes for the month-scoped /pool listing. Picks come from
 # vn_titles.status; nominations come from cycle phase + winner flag.
 _PICK_KIND_EMOJI = {
-    "monthly":  "🌙",
-    "seasonal": "🌸",
-    "special":  "✨",
+    "group_read": "📖",
+    "monthly":    "🌙",
+    "seasonal":   "🌸",
+    "special":    "✨",
 }
 
 # Stored status and cycle-phase codes, as members should read them.
 _STATUS_WORDS = {
-    "monthly":   "Monthly pick",
-    "seasonal":  "Seasonal pick",
-    "special":   "Special pick",
-    "nominated": "Nomination",
+    "group_read": "Group read",
+    "monthly":    "Monthly pick",
+    "seasonal":   "Seasonal pick",
+    "special":    "Special pick",
+    "nominated":  "Nomination",
 }
 _PHASE_WORDS = {
     "nominating": "nominations open",

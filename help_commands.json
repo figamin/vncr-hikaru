@@ -201,19 +201,19 @@
     {
       "name": "/nominate",
       "category": "picks",
-      "short_description": "Nominate a VN for an upcoming monthly or seasonal voting.",
-      "usage": "/nominate title:<title> [status:<monthly|seasonal>] [target_month:<YYYY-MM>]",
-      "description": "Nominate a VN for an upcoming vote in this server. Nominations stay until voting opens, so no vote needs to be running. One nomination per member per period. Monthly and seasonal votes are separate: pick one with `status` (monthly by default). When a manager opens voting, every nomination for that period goes on the ballot. Your nomination gets a pool entry number shown in /pool; /pool_entry id:N shows it.",
-      "parameters": "• `title`: Search for a VN by title (type at least 2 characters to search VNDB)\n• `status`: Optional - `monthly` (default) or `seasonal`\n• `target_month`: Optional - YYYY-MM (default: next month, or next season for seasonal)",
-      "example": "/nominate status:seasonal title:Subarashiki Hibi"
+      "short_description": "Nominate a VN for the next group read vote.",
+      "usage": "/nominate title:<title>",
+      "description": "Nominate a VN for this server's next group read vote (and preview its estimated reading window from vn-window-2). Nominations stay until voting opens, so no vote needs to be running. One nomination per member per round. Your nomination gets a pool entry number shown in /pool; /pool_entry id:N shows it.",
+      "parameters": "• `title`: Search for a VN by title (type at least 2 characters to search VNDB)",
+      "example": "/nominate title:Subarashiki Hibi"
     },
     {
       "name": "/vote",
       "category": "picks",
-      "short_description": "Open a personal voting menu for the open votes in this server.",
+      "short_description": "Open a personal voting menu for the open group read vote.",
       "usage": "/vote",
-      "description": "Opens a private copy of this server's open vote: same nominees, same controls, same role requirements. Handy when the vote message has scrolled away. Shows both the monthly and the seasonal vote when both are open. You can also vote with the buttons on the vote message itself.",
-      "parameters": "_(none: the menu shows whichever votes are open in this server.)_",
+      "description": "Opens a private copy of this server's open vote: same nominees, same controls, same role requirements. Handy when the vote message has scrolled away. You can also vote with the buttons on the vote message itself.",
+      "parameters": "_(none: the menu shows the open vote in this server.)_",
       "example": "/vote"
     },
     {
@@ -228,9 +228,9 @@
     {
       "name": "/manage_voting",
       "category": "manager",
-      "short_description": "Manager: open the voting dashboard (votes and settings).",
+      "short_description": "Manager: open the group read voting dashboard (votes and settings).",
       "usage": "/manage_voting",
-      "description": "Manager-only. Opens a private dashboard showing the monthly and the seasonal vote, with buttons for what can be done next: open voting (target month, choice mode, number of winners, duration), post the vote message in this channel, close or cancel voting, and set server defaults (voting role, vote layout). Monthly and seasonal votes run independently. Closing adds the winners to the pool and updates the vote message with the final standings; announce the winner with /monthly or /seasonal.",
+      "description": "Manager-only. Opens a private dashboard showing the group read vote state, with buttons for what can be done next: open voting (choice mode, number of winners, auto-close timer, optional read days override), post the vote message in this channel, close or cancel voting, reopen a closed vote, and set server defaults (voting role, vote layout). Closing promotes the winning VN(s) with an auto-estimated vn-window-2 duration (or admin override) and creates a Discord Scheduled Event spanning the reading window.",
       "parameters": "_(none: the dashboard collects everything through its buttons and forms.)_",
       "example": "/manage_voting"
     },
