@@ -31,6 +31,8 @@ from lib.utils import (
     current_anime_season,
     format_season_label,
     format_season_label_from_yyyy_mm,
+    format_group_vote_label,
+    get_group_vote_session_number,
     month_to_season_name,
     prev_season,
     next_season,
@@ -192,6 +194,7 @@ _SEASON_CHOICES = [
 
 POOL_FILTER_CHOICES = [
     app_commands.Choice(name="All", value="all"),
+    app_commands.Choice(name="Group read picks only", value="group_read"),
     app_commands.Choice(name="Monthly picks only", value="monthly"),
     # No "Seasonal picks only": /pool opens in monthly view, which only shows
     # single-month rows, so seasonal picks (always multi-month) never match.
@@ -223,10 +226,18 @@ _PHASE_WORDS = {
     "closed":     "voting closed",
 }
 _FILTER_WORDS = {
+    "group_read":  "Group reads",
     "monthly":     "Monthly picks",
     "special":     "Special picks",
     "nominations": "Nominations",
 }
+
+
+def _format_pool_period(start_m: str, end_m: str) -> str:
+    """Format a vn_titles [start_month, end_month] range cleanly."""
+    if start_m == "group_read" and end_m == "group_read":
+        return "Group vote"
+    return style.month_range(start_m, end_m)
 
 
 def _status_words(status: Optional[str]) -> str:
@@ -910,7 +921,7 @@ class VNTitleManagement(commands.Cog):
             title = title_ja or title_en or vndb_id
             label = style.SEP.join((
                 f"#{pool_id}", title, _status_words(status),
-                style.month_range(start_m, end_m),
+                _format_pool_period(start_m, end_m),
             ))
             if len(label) > 100:
                 label = label[:99] + "…"
@@ -947,7 +958,7 @@ class VNTitleManagement(commands.Cog):
             title = title_ja or title_en or vndb_id
             label = style.SEP.join((
                 f"#{rid}", title, _status_words(status),
-                style.month_range(start_m, end_m),
+                _format_pool_period(start_m, end_m),
             ))
             if len(label) > 100:
                 label = label[:99] + "…"
@@ -1270,7 +1281,7 @@ class VNTitleManagement(commands.Cog):
         removed_title = inert_text(title_ja or title_en or title_cache or vndb_id)
         await interaction.followup.send(style.ok(
             f"Removed pool entry **#{pool_id}**{style.SEP}**{removed_title}** "
-            f"({_status_words(status).lower()}, {style.month_range(start_m, end_m)})."
+            f"({_status_words(status).lower()}, {_format_pool_period(start_m, end_m)})."
         ))
 
     async def _pool_edit(
@@ -1595,7 +1606,7 @@ class VNTitleManagement(commands.Cog):
             url=f"https://vndb.org/{vndb_id}",
         )
         embed.add_field(name="Status", value=status_text, inline=True)
-        embed.add_field(name="Period", value=style.month_range(start_m, end_m), inline=True)
+        embed.add_field(name="Period", value=_format_pool_period(start_m, end_m), inline=True)
         embed.add_field(name="Points", value=f"{pts:,}点", inline=True)
         score_bits: list[str] = []
         if vndb_extras.get("rating"):
@@ -1606,10 +1617,15 @@ class VNTitleManagement(commands.Cog):
         if score_bits:
             embed.add_field(name="Scores", value=" · ".join(score_bits), inline=False)
         if cycle_id is not None:
-            vote_kind = (kind or "monthly").capitalize()
+            vote_label = format_group_vote_label(
+                await get_group_vote_session_number(
+                    self.bot, gid or interaction.guild.id, cycle_id,
+                    kind=kind or "monthly",
+                )
+            )
             embed.add_field(
                 name="Voting",
-                value=f"{vote_kind} vote{style.SEP}{_PHASE_WORDS.get(phase, 'voting closed')}",
+                value=f"{vote_label}{style.SEP}{_PHASE_WORDS.get(phase, 'voting closed')}",
                 inline=False,
             )
 
@@ -1782,12 +1798,12 @@ class VNTitleManagement(commands.Cog):
         if view_mode == "seasonal":
             rows = [r for r in rows if r[3] != r[4]]
         else:
-            rows = [r for r in rows if r[3] == r[4]]
+            rows = [r for r in rows if r[3] == r[4] or r[9] == "group_read"]
 
         # Apply filter. Status indices: see GET_VN_TITLES_FOR_MONTH column 9.
         if filter_value == "nominations":
             rows = [r for r in rows if r[9] == "nominated"]
-        elif filter_value in ("monthly", "seasonal", "special"):
+        elif filter_value in ("group_read", "monthly", "seasonal", "special"):
             rows = [r for r in rows if r[9] == filter_value]
         # 'all' → no filter
 
@@ -1832,12 +1848,29 @@ class VNTitleManagement(commands.Cog):
         # Build (section_header, lines) tuples in render order. Monthly noms
         # render before seasonal noms since the monthly cadence is the more
         # common cycle members watch week-to-week.
-        monthly_noms = [r for r in noms if r[3] == r[4]]
+        group_noms = [
+            r for r in noms if r[3] == "group_read" and r[4] == "group_read"
+        ]
+        monthly_noms = [
+            r for r in noms
+            if r[3] == r[4] and not (r[3] == "group_read")
+        ]
         seasonal_noms = [r for r in noms if r[3] != r[4]]
+        group_header = "Group vote nominations"
+        if group_noms and not all_servers:
+            active_cycle_id = next(
+                (r[10] for r in group_noms
+                 if r[10] is not None and r[13] == "voting"), None,
+            )
+            session_num = await get_group_vote_session_number(
+                bot, guild_id, active_cycle_id,
+            )
+            group_header = f"{format_group_vote_label(session_num)} nominations"
         names = await _member_names(bot, [r[11] for r in noms])
         sections: list[tuple[str, list[str]]] = []
         for label_text, section_rows in (
             ("Picks", picks),
+            (group_header, group_noms),
             ("Monthly nominations", monthly_noms),
             ("Seasonal nominations", seasonal_noms),
         ):
@@ -1942,7 +1975,10 @@ class VNTitleManagement(commands.Cog):
             server_tag = self._server_tag(bot, gid) if all_servers else ""
             # Hide the period segment when it matches the view's range.
             period_segment = (
-                "" if (start_m == expected_start and end_m == expected_end)
+                "" if (
+                    (start_m == expected_start and end_m == expected_end)
+                    or (start_m == "group_read" and end_m == "group_read")
+                )
                 else f"{style.SEP}{style.month_range(start_m, end_m)}"
             )
             if status == "nominated":

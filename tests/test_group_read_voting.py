@@ -1,11 +1,13 @@
 """Tests for duration-based group-read voting, Discord Scheduled Events, and migration."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+from PIL import Image
 import pytest
 
 import cogs.vn_cycle as vn_cycle
@@ -15,9 +17,12 @@ from cogs.vn_cycle import (
     VNCycleCog,
     VotingAdminPanelView,
     _build_panel_text,
+    _create_group_read_event,
     _fetch_panel_state,
+    _render_group_read_event_image,
 )
 from lib.migrations import _add_group_read_fields, run_migrations
+from lib.monthly_banner import MonthlyBannerGenerator
 from lib.utils import DatabaseQueries
 from lib.vn_duration import WindowEstimate, estimate_from_sources
 from lib.vndb_api import CREATE_VNDB_CACHE_TABLE
@@ -181,15 +186,68 @@ async def test_manage_voting_panel_uses_group_read_instead_of_monthly_seasonal(
 
     state = await _fetch_panel_state(schema_bot, GUILD_ID)
     text = await _build_panel_text(schema_bot, state)
-    assert "Group read" in text
+    assert "Group vote #1" in text
     assert "Monthly" not in text
     assert "Seasonal" not in text
 
     view = VotingAdminPanelView(cog, state)
     labels = [getattr(c, "label", "") for c in view.children]
-    assert "Open group read voting" in labels
+    assert "Open group vote #1" in labels
     assert "Open monthly voting" not in labels
     assert "Open seasonal voting" not in labels
+
+
+@pytest.mark.asyncio
+async def test_session_numbers_increment_per_guild_and_titles_use_them(
+    schema_bot: FakeBot, monkeypatch
+):
+    from lib.utils import get_group_vote_session_number
+
+    async def _fake_estimate(_bot, vndb_id: str):
+        return WindowEstimate(vndb_id=vndb_id, server_hours=10.0, days=14), None
+
+    monkeypatch.setattr(vn_cycle, "estimate_vn_duration", _fake_estimate)
+    guild = MagicMock()
+    guild.id = GUILD_ID
+    guild.create_scheduled_event = AsyncMock(return_value=None)
+    cog = _make_cog(schema_bot, guild)
+    interaction = _make_interaction(guild)
+
+    nom = await _seed_nomination(schema_bot, vndb_id="v1", user_id=1, title="A")
+    await cog._open_voting(interaction, kind=GROUP_READ_KIND)
+    c1 = await schema_bot.GET_ONE(DatabaseQueries.GET_ACTIVE_CYCLE, (GUILD_ID, GROUP_READ_KIND))
+    assert await get_group_vote_session_number(schema_bot, GUILD_ID, c1[0]) == 1
+    nominees = await schema_bot.GET(DatabaseQueries.GET_CYCLE_NOMINEES, (c1[0],))
+    tally = await schema_bot.GET(DatabaseQueries.TALLY_VOTES, (c1[0],))
+    embed = await vn_cycle._render_vote_prompt(schema_bot, c1, nominees, tally)
+    assert embed.title == "🗳️ Group vote #1"
+
+    await schema_bot.RUN(DatabaseQueries.INSERT_VOTE, (c1[0], 100, GUILD_ID, nom))
+    await cog._close_voting(interaction, kind=GROUP_READ_KIND)
+    assert "Group vote #1" in interaction.followup.messages[-1]["content"]
+
+    # Next session is #2 for this guild, but #1 for another guild.
+    assert await get_group_vote_session_number(schema_bot, GUILD_ID) == 2
+    assert await get_group_vote_session_number(schema_bot, GUILD_ID + 1) == 1
+
+
+@pytest.mark.asyncio
+async def test_group_read_nominations_show_in_pool(schema_bot: FakeBot):
+    from cogs.vn_title_management import VNTitleManagement
+
+    schema_bot.get_guild = lambda gid: None
+    await _seed_nomination(schema_bot, vndb_id="v9", user_id=5, title="Pool Nominee")
+    pool_cog = object.__new__(VNTitleManagement)
+    pool_cog.bot = schema_bot
+    for filt in ("all", "nominations"):
+        pages = await pool_cog._build_pool_pages(
+            schema_bot, guild_id=GUILD_ID, month=8, year=2026,
+            filter_value=filt, all_servers=False,
+        )
+        body = pages[0].description
+        assert "Pool Nominee" in body
+        assert "Group vote #1 nominations" in body
+        assert "group_read" not in body
 
 
 @pytest.mark.asyncio
@@ -213,6 +271,22 @@ async def test_group_read_close_promotes_winner_and_creates_scheduled_event(
         return WindowEstimate(vndb_id=vndb_id, server_hours=42.5, days=35), None
 
     monkeypatch.setattr(vn_cycle, "estimate_vn_duration", _fake_estimate)
+    fake_vn = SimpleNamespace(
+        vndb_id="v2002",
+        title_en="STEINS;GATE",
+        title_ja="STEINS;GATE",
+        description="A sci-fi visual novel about time travel.",
+        get_normalized_description=AsyncMock(
+            return_value="A sci-fi visual novel about time travel."
+        ),
+    )
+    monkeypatch.setattr(vn_cycle, "from_vndb_id", AsyncMock(return_value=fake_vn))
+    fake_png = b"\x89PNG\r\n\x1a\nfake"
+    monkeypatch.setattr(
+        vn_cycle,
+        "_render_group_read_event_image",
+        AsyncMock(return_value=fake_png),
+    )
 
     nom1 = await _seed_nomination(schema_bot, vndb_id="v2002", user_id=10, title="STEINS;GATE")
     nom2 = await _seed_nomination(schema_bot, vndb_id="v2016", user_id=11, title="悪魔城ドラキュラ")
@@ -257,9 +331,17 @@ async def test_group_read_close_promotes_winner_and_creates_scheduled_event(
     # Verify Discord Scheduled Event call.
     assert len(created_events) == 1
     ev_call = created_events[0]
-    assert ev_call["name"] == "Group Read: STEINS;GATE"
+    assert ev_call["name"] == "STEINS;GATE"
+    assert ev_call["location"] == "STEINS;GATE · ~42h 30m"
+    assert ev_call["description"].startswith("A sci-fi visual novel about time travel.\n\n")
+    assert "https://vnclub.figamin.net/vn/v2002/" in ev_call["description"]
+    assert "vndb.org" not in ev_call["description"]
+    assert "Window:" not in ev_call["description"]
+    assert "/log_group_read" not in ev_call["description"]
+    assert "VNCR Group Read" not in ev_call["description"]
     assert ev_call["entity_type"] == discord.EntityType.external
     assert ev_call["privacy_level"] == discord.PrivacyLevel.guild_only
+    assert ev_call["image"] == fake_png
     delta_days = (ev_call["end_time"] - ev_call["start_time"]).total_seconds() / 86400.0
     assert 34.9 <= delta_days <= 35.1
 
@@ -286,6 +368,12 @@ async def test_group_read_duration_override_and_forbidden_event_handled_graceful
         return WindowEstimate(vndb_id=vndb_id, server_hours=18.0, days=21), None
 
     monkeypatch.setattr(vn_cycle, "estimate_vn_duration", _fake_estimate)
+    monkeypatch.setattr(vn_cycle, "from_vndb_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        vn_cycle,
+        "_render_group_read_event_image",
+        AsyncMock(return_value=None),
+    )
 
     nom1 = await _seed_nomination(schema_bot, vndb_id="v97", user_id=20, title="Narcissu")
     cog = _make_cog(schema_bot, guild)
@@ -335,6 +423,12 @@ async def test_reopen_group_read_cycle_deletes_event_and_demotes_winner(
         return WindowEstimate(vndb_id=vndb_id, server_hours=20.0, days=21), None
 
     monkeypatch.setattr(vn_cycle, "estimate_vn_duration", _fake_estimate)
+    monkeypatch.setattr(vn_cycle, "from_vndb_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        vn_cycle,
+        "_render_group_read_event_image",
+        AsyncMock(return_value=None),
+    )
 
     nom1 = await _seed_nomination(schema_bot, vndb_id="v123", user_id=30, title="Test VN")
     cog = _make_cog(schema_bot, guild)
@@ -357,3 +451,191 @@ async def test_reopen_group_read_cycle_deletes_event_and_demotes_winner(
     assert row == ("nominated", "group_read", "group_read", None, None, None, None)
     reopened = await schema_bot.GET_ONE(DatabaseQueries.GET_CYCLE_BY_ID, (cycle_id,))
     assert reopened[2] == "voting"
+
+
+@pytest.mark.asyncio
+async def test_create_group_read_event_omits_image_when_none():
+    recorded: list[dict] = []
+
+    async def _fake_create_event(**kwargs):
+        recorded.append(kwargs)
+        ev = MagicMock()
+        ev.id = 12345
+        ev.url = "https://discord.com/events/1/12345"
+        return ev
+
+    guild = MagicMock()
+    guild.create_scheduled_event = AsyncMock(side_effect=_fake_create_event)
+    start_dt = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    end_dt = start_dt + timedelta(days=49)
+
+    await _create_group_read_event(
+        guild, "Test VN", "v539", start_dt, end_dt, 49, 31.05, image=None,
+    )
+    assert "image" not in recorded[0]
+
+    await _create_group_read_event(
+        guild, "Test VN", "v539", start_dt, end_dt, 49, 31.05, image=b"pngbytes",
+    )
+    assert recorded[1]["image"] == b"pngbytes"
+
+
+@pytest.mark.asyncio
+async def test_render_group_read_event_image_produces_banner_png(monkeypatch):
+    fake_vn = SimpleNamespace(
+        vndb_id="v539",
+        title_ja="めぐり、ひとひら。",
+        title_en="Meguri, Hitohira.",
+        thumbnail_url=None,
+        thumbnail_is_nsfw=False,
+        length_rating=3,
+        length_minutes=1860,
+        description=None,
+    )
+    fake_jiten = SimpleNamespace(
+        character_count=600000,
+        difficulty_raw=2.8,
+        unique_kanji_count=1800,
+        dialogue_percentage=55.0,
+        cover_url=None,
+    )
+
+    class _FakeJitenClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            return None
+
+        async def get_by_vndb_id(self, vndb_id: str, need_cover: bool = False):
+            return fake_jiten
+
+    monkeypatch.setattr(vn_cycle, "from_vndb_id", AsyncMock(return_value=fake_vn))
+    monkeypatch.setattr(vn_cycle, "JitenClient", _FakeJitenClient)
+    monkeypatch.setattr(vn_cycle, "fetch_vndb_extras", AsyncMock(return_value={}))
+
+    start_dt = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    end_dt = start_dt + timedelta(days=49)
+    data = await _render_group_read_event_image(
+        MagicMock(), "v539", start_dt, end_dt, 49,
+    )
+
+    assert data is not None
+    assert data.startswith(b"\x89PNG")
+    with Image.open(io.BytesIO(data)) as img:
+        assert img.size == (
+            MonthlyBannerGenerator.BANNER_WIDTH,
+            MonthlyBannerGenerator.BANNER_HEIGHT,
+        )
+
+
+@pytest.mark.asyncio
+async def test_render_group_read_event_image_returns_none_on_missing_vn_or_error(monkeypatch):
+    start_dt = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    end_dt = start_dt + timedelta(days=49)
+
+    monkeypatch.setattr(vn_cycle, "from_vndb_id", AsyncMock(return_value=None))
+    assert await _render_group_read_event_image(MagicMock(), "v539", start_dt, end_dt, 49) is None
+
+    monkeypatch.setattr(vn_cycle, "from_vndb_id", AsyncMock(side_effect=RuntimeError("boom")))
+    assert await _render_group_read_event_image(MagicMock(), "v539", start_dt, end_dt, 49) is None
+
+
+@pytest.mark.asyncio
+async def test_create_group_read_event_formatting_and_truncation():
+    recorded: list[dict] = []
+
+    async def _fake_create_event(**kwargs):
+        recorded.append(kwargs)
+        ev = MagicMock()
+        ev.id = 12345
+        ev.url = "https://discord.com/events/1/12345"
+        return ev
+
+    guild = MagicMock()
+    guild.create_scheduled_event = AsyncMock(side_effect=_fake_create_event)
+    start_dt = datetime(2026, 12, 7, tzinfo=timezone.utc)
+    end_dt = start_dt + timedelta(days=49)
+
+    # 1. Romaji + estimated reading time + VNDB description.
+    await _create_group_read_event(
+        guild,
+        "めぐり、ひとひら。",
+        "v539",
+        start_dt,
+        end_dt,
+        49,
+        31.05,
+        romaji_title="Meguri, Hitohira.",
+        vn_description="A short story about autumn leaves.",
+    )
+    ev1 = recorded[-1]
+    assert ev1["name"] == "めぐり、ひとひら。"
+    assert ev1["location"] == "Meguri, Hitohira. · ~31h 3m"
+    assert ev1["description"] == (
+        "A short story about autumn leaves.\n\n"
+        "December 7, 2026 – January 25, 2027\n"
+        "https://vnclub.figamin.net/vn/v539/"
+    )
+
+    # 2. No romaji -> only estimated reading time in location.
+    await _create_group_read_event(
+        guild,
+        "めぐり、ひとひら。",
+        "v539",
+        start_dt,
+        end_dt,
+        49,
+        31.05,
+        romaji_title=None,
+        vn_description=None,
+    )
+    ev2 = recorded[-1]
+    assert ev2["location"] == "~31h 3m"
+    assert ev2["description"] == (
+        "December 7, 2026 – January 25, 2027\n"
+        "https://vnclub.figamin.net/vn/v539/"
+    )
+
+    # 3. Long romaji preserves estimated reading time within 100 chars;
+    #    long VNDB description truncates while preserving the footer.
+    long_romaji = "A" * 120
+    long_desc = "Word " * 300
+    await _create_group_read_event(
+        guild,
+        "Long Title",
+        "v539",
+        start_dt,
+        end_dt,
+        49,
+        31.05,
+        romaji_title=long_romaji,
+        vn_description=long_desc,
+    )
+    ev3 = recorded[-1]
+    assert len(ev3["location"]) <= 100
+    assert ev3["location"].endswith(" · ~31h 3m")
+    assert len(ev3["description"]) <= 1000
+    assert ev3["description"].endswith(
+        "\n\nDecember 7, 2026 – January 25, 2027\n"
+        "https://vnclub.figamin.net/vn/v539/"
+    )
+
+    # 4. Neither romaji nor estimated hours -> falls back to vndb_id.
+    await _create_group_read_event(
+        guild,
+        "Fallback VN",
+        "v539",
+        start_dt,
+        end_dt,
+        49,
+        None,
+        romaji_title="",
+        vn_description="No description available.",
+    )
+    ev4 = recorded[-1]
+    assert ev4["location"] == "v539"
+    assert ev4["description"] == (
+        "December 7, 2026 – January 25, 2027\n"
+        "https://vnclub.figamin.net/vn/v539/"
+    )

@@ -51,8 +51,10 @@ from lib.bot import VNClubBot
 from lib.embeds import EmbedBuilder, build_vn_links_view
 from lib.jiten_client import JitenClient
 from lib.monthly_banner import (
+    MonthlyBannerGenerator,
     days_in_month as _days_in_month_shared,
     month_label_for as _month_label_shared,
+    render_banner_for_vn_entry,
 )
 from lib.utils import (
     inert_text,
@@ -65,13 +67,16 @@ from lib.utils import (
     current_anime_season,
     format_season_label,
     format_season_label_from_yyyy_mm,
+    format_group_vote_label,
     get_current_month,
+    get_group_vote_session_number,
     handle_command_error,
     is_manager,
     month_to_season_name,
     next_season,
     resolve_vn_from_input,
     season_to_months,
+    smart_truncate,
     validate_month_format,
     validate_user_permission,
 )
@@ -79,7 +84,7 @@ from lib.theme_service import gather_theme_attributes, load_period_theme
 from lib.themes import all_unverified, evaluate_theme
 from lib.vncr_db import get_external_ratings
 from lib.vn_duration import estimate_vn_duration, format_hours as _format_duration_hours
-from lib.vndb_api import from_vndb_id
+from lib.vndb_api import fetch_vndb_extras, from_vndb_id
 from lib.autocomplete import vn_autocomplete, month_picker_future_autocomplete
 from cogs.username_fetcher import cache_user
 
@@ -663,6 +668,54 @@ def _winners_after_tiebreak(tally: list, winner_count: int) -> list:
     return winners
 
 
+async def _render_group_read_event_image(
+    bot,
+    vndb_id: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    duration_days: int,
+    vn_info=None,
+) -> Optional[bytes]:
+    """Render a group-read banner PNG for the Discord Scheduled Event cover."""
+    try:
+        if vn_info is None:
+            vn_info = await from_vndb_id(bot, vndb_id)
+        if not vn_info:
+            return None
+        async with JitenClient() as jiten, MonthlyBannerGenerator() as banner_gen:
+            jiten_data = None
+            try:
+                jiten_data = await jiten.get_by_vndb_id(
+                    vndb_id, need_cover=bool(vn_info.thumbnail_is_nsfw),
+                )
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("jiten lookup failed for group read event %s: %s", vndb_id, exc)
+            vndb_extras: dict = {}
+            try:
+                vndb_extras = await fetch_vndb_extras(vndb_id)
+            except Exception as exc:  # noqa: BLE001
+                _log.warning("fetch_vndb_extras failed for group read event %s: %s", vndb_id, exc)
+            period_label = (
+                f"{start_dt.strftime('%b')} {start_dt.day} – "
+                f"{end_dt.strftime('%b')} {end_dt.day}"
+            )
+            buf = await render_banner_for_vn_entry(
+                banner_gen,
+                vn_info,
+                jiten_data,
+                start_dt.strftime("%Y-%m"),
+                vndb_extras=vndb_extras,
+                eyebrow_label="GROUP READ",
+                period_label_override=period_label,
+                duration_days_override=duration_days,
+                window_word="group read",
+            )
+            return buf.getvalue()
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("Failed to render group read event image for %s: %s", vndb_id, exc)
+        return None
+
+
 async def _create_group_read_event(
     guild: Optional[discord.Guild],
     title: str,
@@ -671,6 +724,9 @@ async def _create_group_read_event(
     end_dt: datetime,
     duration_days: int,
     estimated_hours: Optional[float],
+    image: Optional[bytes] = None,
+    romaji_title: Optional[str] = None,
+    vn_description: Optional[str] = None,
 ) -> tuple[Optional[discord.ScheduledEvent], Optional[str]]:
     """Create a Discord Scheduled Event spanning the group read duration."""
     if guild is None or not hasattr(guild, "create_scheduled_event"):
@@ -679,28 +735,56 @@ async def _create_group_read_event(
     event_start = max(start_dt, now + timedelta(minutes=2))
     event_end = max(end_dt, event_start + timedelta(days=1))
 
-    desc_lines = [
-        f"VNCR Group Read for {title} ({vndb_id}).",
-        f"Window: {duration_days} days.",
-    ]
-    if estimated_hours and estimated_hours > 0:
-        desc_lines.append(f"Estimated reading time: ~{_format_duration_hours(estimated_hours)}.")
-    desc_lines.extend([
-        f"VNDB: https://vndb.org/{vndb_id}",
-        "Log your reading sessions in Muramasa with /log_group_read!",
-    ])
+    clean_romaji = (romaji_title or "").strip()
+    est_str = (
+        f"~{_format_duration_hours(estimated_hours)}"
+        if (estimated_hours and estimated_hours > 0)
+        else ""
+    )
+    if clean_romaji and est_str:
+        sep = " · "
+        if len(clean_romaji) + len(sep) + len(est_str) > 100:
+            clean_romaji = _truncate_label(clean_romaji, 100 - len(sep) - len(est_str))
+        location = f"{clean_romaji}{sep}{est_str}"
+    elif clean_romaji:
+        location = _truncate_label(clean_romaji, 100)
+    elif est_str:
+        location = est_str[:100]
+    else:
+        location = vndb_id[:100]
+
+    date_range = (
+        f"{start_dt.strftime('%B')} {start_dt.day}, {start_dt.year} – "
+        f"{end_dt.strftime('%B')} {end_dt.day}, {end_dt.year}"
+    )
+    footer = f"{date_range}\nhttps://vnclub.figamin.net/vn/{vndb_id}/"
+    clean_desc = (vn_description or "").strip()
+    if clean_desc == "No description available.":
+        clean_desc = ""
+    if clean_desc:
+        desc_budget = max(0, 1000 - len(footer) - 2)
+        if desc_budget > 0:
+            description = f"{smart_truncate(clean_desc, desc_budget)}\n\n{footer}"
+        else:
+            description = footer[:1000]
+    else:
+        description = footer[:1000]
+
+    kwargs: dict = {
+        "name": title[:100],
+        "description": description,
+        "start_time": event_start,
+        "end_time": event_end,
+        "entity_type": discord.EntityType.external,
+        "privacy_level": discord.PrivacyLevel.guild_only,
+        "location": location,
+        "reason": f"Group read vote succeeded for {vndb_id}",
+    }
+    if image is not None:
+        kwargs["image"] = image
 
     try:
-        event = await guild.create_scheduled_event(
-            name=f"Group Read: {title}"[:100],
-            description="\n".join(desc_lines)[:1000],
-            start_time=event_start,
-            end_time=event_end,
-            entity_type=discord.EntityType.external,
-            privacy_level=discord.PrivacyLevel.guild_only,
-            location=f"VNCR Group Read ({vndb_id})"[:100],
-            reason=f"Group read vote succeeded for {vndb_id}",
-        )
+        event = await guild.create_scheduled_event(**kwargs)
         return event, None
     except discord.Forbidden:
         return None, "Missing 'Manage Events' permission to create the scheduled event."
@@ -756,12 +840,21 @@ def _build_close_voting_summary(
         worth distinguishing in the message.
     """
     kind_label = _kind_label(cycle_kind)
+    is_group_vote = (cycle_kind == GROUP_READ_KIND) or period_label.startswith("Group vote #")
     extra_tail = ("\n" + "\n".join(event_notes)) if event_notes else ""
     if not winners:
         if tally:
+            if is_group_vote:
+                return style.ok(
+                    f"**{period_label}** closed: no votes cast, nothing to promote."
+                )
             return style.ok(
                 f"{kind_label} voting closed for **{period_label}**: "
                 "no votes cast, nothing to promote."
+            )
+        if is_group_vote:
+            return style.ok(
+                f"**{period_label}** closed: no nominees, nothing to promote."
             )
         return style.ok(
             f"{kind_label} voting closed for **{period_label}**: "
@@ -790,15 +883,33 @@ def _build_close_voting_summary(
         if w[1] in promoted_pool_ids:
             pid = promoted_pool_ids[w[1]]
             if tied:
+                if is_group_vote:
+                    return style.ok(
+                        f"**{period_label}** closed. "
+                        f"Tied at {votes_str}; **{w[2]}** wins as the earliest "
+                        f"nomination (pool entry **#{pid}**)."
+                    ) + dur_suffix + extra_tail
                 return style.ok(
                     f"{kind_label} voting closed for **{period_label}**. "
                     f"Tied at {votes_str}; **{w[2]}** wins as the earliest "
                     f"nomination (pool entry **#{pid}**)."
                 ) + dur_suffix + extra_tail
+            if is_group_vote:
+                return style.ok(
+                    f"**{w[2]}** wins **{period_label}** "
+                    f"({votes_str}, pool entry **#{pid}**)."
+                ) + dur_suffix + extra_tail
             return style.ok(
                 f"**{w[2]}** wins the {cycle_kind} vote for "
                 f"**{period_label}** ({votes_str}, pool entry **#{pid}**)."
             ) + dur_suffix + extra_tail
+        if is_group_vote:
+            return style.info(
+                f"**{w[2]}** ({votes_str}) won **{period_label}**, "
+                "but its pool entry was removed before voting closed, so it "
+                "couldn't be promoted. Re-add it with `/manage_pool action:Add` "
+                "if it should still count."
+            )
         return style.info(
             f"**{w[2]}** ({votes_str}) won the {cycle_kind} vote for "
             f"**{period_label}**, but its pool entry was removed before "
@@ -820,6 +931,10 @@ def _build_close_voting_summary(
             parts.append(
                 f"**{w[2]}** ({votes_str}, pool entry removed during the vote)"
             )
+    if is_group_vote:
+        return style.ok(
+            f"Winners of **{period_label}**: " + ", ".join(parts)
+        ) + extra_tail
     return style.ok(
         f"Winners of the {cycle_kind} vote for **{period_label}**: "
         + ", ".join(parts)
@@ -1178,9 +1293,11 @@ async def _render_vote_prompt(
     ``personal`` marks the private copy sent by /vote, whose footer should
     not point back at /vote.
     """
-    period_label = await cycle_period_label_with_season(bot, cycle_row)
     kind = cycle_row[CYCLE_KIND] or "monthly"
-    title_lead = f"{_kind_label(kind)} vote"
+    session_num = await get_group_vote_session_number(
+        bot, cycle_row[CYCLE_GUILD_ID], cycle_row[CYCLE_ID], kind=kind,
+    )
+    title_lead = format_group_vote_label(session_num)
     choice_mode = cycle_row[CYCLE_CHOICE_MODE] or "single"
     winner_count = cycle_row[CYCLE_WINNER_COUNT] or 1
     closes_at = cycle_row[CYCLE_CLOSES_AT]
@@ -1313,7 +1430,7 @@ async def _render_vote_prompt(
         )
         description = description[:_VOTE_DESC_BUDGET].rstrip() + "\n_…truncated._"
     embed = discord.Embed(
-        title=style.title("🗳️", title_lead, period_label),
+        title=style.title("🗳️", title_lead),
         description=description,
         color=style.ACCENT,
     )
@@ -1502,10 +1619,6 @@ async def _handle_remove_vote(interaction: discord.Interaction,
 
 # Surfaced on /nominate and /vote — those still use Discord choice
 # dropdowns since they're plain user commands, not the admin dashboard.
-CYCLE_KIND_CHOICES = [
-    app_commands.Choice(name="Monthly voting", value="monthly"),
-    app_commands.Choice(name="Seasonal voting (3-month range)", value="seasonal"),
-]
 
 # Buttons-mode caps at 20 nominees because Discord allows 5 buttons × 4 rows
 # (row 4 reserved for Participants/Manage-votes utility buttons).
@@ -1583,8 +1696,19 @@ async def _fetch_panel_state(bot, guild_id: int) -> dict:
     if group_read is not None:
         ov_row = await bot.GET_ONE(DatabaseQueries.GET_CYCLE_DURATION_OVERRIDE, (group_read[CYCLE_ID],))
         duration_override = ov_row[0] if ov_row else None
+    session_numbers: dict = {}
+    for kind_key, cyc in (
+        (GROUP_READ_KIND, group_read), ("monthly", monthly), ("seasonal", seasonal),
+    ):
+        if cyc is not None:
+            session_numbers[kind_key] = await get_group_vote_session_number(
+                bot, guild_id, cyc[CYCLE_ID], kind=kind_key,
+            )
+    next_session_number = await get_group_vote_session_number(bot, guild_id)
     return {
         "guild_id": guild_id,
+        "session_numbers": session_numbers,
+        "next_session_number": next_session_number,
         GROUP_READ_KIND: group_read,
         "group_read_duration_override": duration_override,
         "monthly": monthly,
@@ -1604,8 +1728,13 @@ async def _build_panel_text(bot, state: dict) -> str:
             kinds_to_show.append(legacy_kind)
 
     for kind in kinds_to_show:
-        kind_label = _kind_label(kind)
         cycle = state[kind]
+        if cycle is None:
+            kind_label = format_group_vote_label(state.get("next_session_number", 1))
+        else:
+            kind_label = format_group_vote_label(
+                (state.get("session_numbers") or {}).get(kind) or cycle[CYCLE_ID]
+            )
         if cycle is None:
             lines.append(f"• **{kind_label}**{sep}no vote running")
             continue
@@ -1614,12 +1743,11 @@ async def _build_panel_text(bot, state: dict) -> str:
                 f"• **{kind_label}**{sep}{_phase_words(cycle[CYCLE_PHASE])}"
             )
             continue
-        period_label = await cycle_period_label_with_season(bot, cycle)
         nominees = await bot.GET(
             DatabaseQueries.GET_CYCLE_NOMINEES, (cycle[CYCLE_ID],),
         )
         bits = [
-            f"voting open for **{period_label}**",
+            "voting open",
             style.plural(len(nominees), "nominee"),
         ]
         if kind == GROUP_READ_KIND:
@@ -1687,7 +1815,10 @@ class VotingAdminPanelView(discord.ui.View):
         if gr_cycle is None:
             self.add_item(_OpenVotingButton(self, GROUP_READ_KIND))
         elif gr_cycle[CYCLE_PHASE] == "voting":
-            suffix = f" {GROUP_READ_KIND}" if multi_active else ""
+            suffix = (
+                f" #{(self.state.get('session_numbers') or {}).get(GROUP_READ_KIND, gr_cycle[CYCLE_ID])}"
+                if multi_active else ""
+            )
             posted = gr_cycle[CYCLE_MESSAGE_ID] is not None
             self.add_item(_PostMessageButton(self, GROUP_READ_KIND, suffix, posted))
             if posted:
@@ -1701,7 +1832,9 @@ class VotingAdminPanelView(discord.ui.View):
             cycle = self.state.get(kind)
             if cycle is None or cycle[CYCLE_PHASE] != "voting":
                 continue
-            kind_suffix = f" {kind}"
+            kind_suffix = (
+                f" #{(self.state.get('session_numbers') or {}).get(kind, cycle[CYCLE_ID])}"
+            )
             posted = cycle[CYCLE_MESSAGE_ID] is not None
             self.add_item(_PostMessageButton(self, kind, kind_suffix, posted))
             if posted:
@@ -1732,10 +1865,9 @@ class _OpenVotingButton(discord.ui.Button):
     """Opens the modal collecting mode / winners / vote timer / optional duration override."""
 
     def __init__(self, panel: VotingAdminPanelView, kind: str):
-        label_kind = "group read" if kind == GROUP_READ_KIND else kind
         super().__init__(
             style=discord.ButtonStyle.primary,
-            label=f"Open {label_kind} voting",
+            label=f"Open group vote #{panel.state.get('next_session_number', 1)}",
             emoji="🗳️",
         )
         self.panel = panel
@@ -1875,13 +2007,10 @@ class OpenVotingModal(discord.ui.Modal):
     """
 
     def __init__(self, panel: VotingAdminPanelView, kind: str = GROUP_READ_KIND):
-        if kind == GROUP_READ_KIND:
-            kind_label = "group read"
-        elif kind == "monthly":
-            kind_label = "monthly"
-        else:
-            kind_label = "seasonal"
-        super().__init__(title=f"Open {kind_label} voting", timeout=600)
+        super().__init__(
+            title=f"Open group vote #{panel.state.get('next_session_number', 1)}",
+            timeout=600,
+        )
         self.panel = panel
         self.kind = kind
 
@@ -2358,8 +2487,9 @@ class VoteModerationPanelView(discord.ui.View):
     """
 
     def __init__(self, parent_panel: VotingAdminPanelView, kind: str,
-                 cycle_row, votes: list):
+                 cycle_row, votes: list, session_number: Optional[int] = None):
         super().__init__(timeout=600)
+        self.session_number = session_number
         self.parent_panel = parent_panel
         self.cog = parent_panel.cog
         self.kind = kind
@@ -2405,6 +2535,7 @@ class VoteModerationPanelView(discord.ui.View):
         self._build_children()
         content = _build_moderation_text(
             self.kind, self.cycle_row, self.votes, page=self.page,
+            session_number=self.session_number,
         )
         if interaction.response.is_done():
             await interaction.edit_original_response(content=content, view=self)
@@ -2421,7 +2552,10 @@ class VoteModerationPanelView(discord.ui.View):
             await interaction.response.edit_message(content=content, view=new_panel)
 
 
-def _build_moderation_text(kind: str, cycle_row, votes: list, page: int = 0) -> str:
+def _build_moderation_text(
+    kind: str, cycle_row, votes: list, page: int = 0, *,
+    session_number: Optional[int] = None,
+) -> str:
     """Body text for the moderation sub-panel.
 
     Surfaces total count and, when more than 25 votes exist, the current
@@ -2431,8 +2565,8 @@ def _build_moderation_text(kind: str, cycle_row, votes: list, page: int = 0) -> 
     cycle_id = cycle_row[CYCLE_ID]
     total = len(votes)
     lines = [
-        f"🛠️ **Vote moderation**{style.SEP}{_kind_label(kind)} vote "
-        f"(ID {cycle_id})",
+        f"🛠️ **Vote moderation**{style.SEP}"
+        f"{format_group_vote_label(session_number or cycle_id)} (ID {cycle_id})",
         "",
         f"Total votes: **{total:,}**",
     ]
@@ -2500,6 +2634,7 @@ class _VoteModerationSelect(discord.ui.Select):
         content = _build_moderation_text(
             self.mod_view.kind, self.mod_view.cycle_row, self.mod_view.votes,
             page=self.mod_view.page,
+            session_number=self.mod_view.session_number,
         )
         await interaction.response.edit_message(content=content, view=self.mod_view)
 
@@ -2524,6 +2659,7 @@ class _NewerPageButton(discord.ui.Button):
         content = _build_moderation_text(
             self.mod_view.kind, self.mod_view.cycle_row, self.mod_view.votes,
             page=self.mod_view.page,
+            session_number=self.mod_view.session_number,
         )
         await interaction.response.edit_message(content=content, view=self.mod_view)
 
@@ -2549,6 +2685,7 @@ class _OlderPageButton(discord.ui.Button):
         content = _build_moderation_text(
             self.mod_view.kind, self.mod_view.cycle_row, self.mod_view.votes,
             page=self.mod_view.page,
+            session_number=self.mod_view.session_number,
         )
         await interaction.response.edit_message(content=content, view=self.mod_view)
 
@@ -2634,8 +2771,13 @@ class _ManageVotesAdminButton(discord.ui.Button):
         votes = await self.panel.cog.bot.GET(
             DatabaseQueries.GET_ALL_VOTES_IN_CYCLE, (cycle[CYCLE_ID],),
         )
-        mod_view = VoteModerationPanelView(self.panel, self.kind, cycle, votes)
-        content = _build_moderation_text(self.kind, cycle, votes)
+        session_number = (self.panel.state.get("session_numbers") or {}).get(self.kind)
+        mod_view = VoteModerationPanelView(
+            self.panel, self.kind, cycle, votes, session_number=session_number,
+        )
+        content = _build_moderation_text(
+            self.kind, cycle, votes, session_number=session_number,
+        )
         await interaction.response.edit_message(content=content, view=mod_view)
 
 
@@ -2976,16 +3118,23 @@ class VNCycleCog(commands.Cog):
         guild_id = interaction.guild.id
         existing = await _active_cycle(self.bot, guild_id, kind)
         if existing:
+            existing_label = format_group_vote_label(
+                await get_group_vote_session_number(
+                    self.bot, guild_id, existing[CYCLE_ID], kind=kind,
+                )
+            )
             raise ValidationError(
                 "active cycle already exists",
-                f"A {_kind_label(kind).lower()} vote for **{_cycle_period_label(existing)}** is "
-                "already running. Close or cancel it before starting a new one.",
+                f"**{existing_label}** is already running. "
+                "Close or cancel it before starting a new one.",
             )
 
         if kind == GROUP_READ_KIND:
             target = GROUP_READ_PERIOD_SENTINEL
             target_end = GROUP_READ_PERIOD_SENTINEL
-            period_label = "Group Read"
+            period_label = format_group_vote_label(
+                await get_group_vote_session_number(self.bot, guild_id)
+            )
         elif kind == "seasonal":
             if not season:
                 raise ValidationError(
@@ -3148,10 +3297,15 @@ class VNCycleCog(commands.Cog):
             details.append(f"only <@&{allowed_role_id}> can vote")
         theme_note = await self._off_theme_ballot_note(
             guild_id, cycle_id, kind, target, target_end)
+        open_label = format_group_vote_label(
+            await get_group_vote_session_number(
+                self.bot, guild_id, cycle_id, kind=kind,
+            )
+        )
         await interaction.followup.send(
             style.ok(
-                f"{_kind_label(kind)} vote (ID {cycle_id}) is open for "
-                f"**{period_label}**: {', '.join(details)}."
+                f"**{open_label}** (ID {cycle_id}) is open: "
+                f"{', '.join(details)}."
             )
             + "\nPress **Post vote message** in the channel where the vote "
             "should appear. Members can already vote with `/vote`."
@@ -3184,12 +3338,12 @@ class VNCycleCog(commands.Cog):
         cycle = await _active_cycle(self.bot, interaction.guild.id, kind)
         if not cycle:
             raise ValidationError(
-                "no active cycle", f"No {kind} vote is running.",
+                "no active cycle", "No group vote is running.",
             )
         if cycle[CYCLE_PHASE] != "voting":
             raise ValidationError(
                 "wrong phase",
-                f"The {kind} vote isn't taking votes "
+                f"{format_group_vote_label(await get_group_vote_session_number(self.bot, cycle[CYCLE_GUILD_ID], cycle[CYCLE_ID], kind=kind))} isn't taking votes "
                 f"({_phase_words(cycle[CYCLE_PHASE])}). Open voting first.",
             )
 
@@ -3303,11 +3457,11 @@ class VNCycleCog(commands.Cog):
         guild_for_lookup = guild if guild is not None else interaction.guild
         cycle = await _active_cycle(self.bot, guild_for_lookup.id, kind)
         if not cycle:
-            raise ValidationError("no active cycle", f"No {kind} vote is running.")
+            raise ValidationError("no active cycle", "No group vote is running.")
         if cycle[CYCLE_PHASE] != "voting":
             raise ValidationError(
                 "wrong phase",
-                f"The {kind} vote isn't taking votes "
+                f"{format_group_vote_label(await get_group_vote_session_number(self.bot, cycle[CYCLE_GUILD_ID], cycle[CYCLE_ID], kind=kind))} isn't taking votes "
                 f"({_phase_words(cycle[CYCLE_PHASE])}).",
             )
         if expected_cycle_id is not None and cycle[CYCLE_ID] != expected_cycle_id:
@@ -3387,7 +3541,11 @@ class VNCycleCog(commands.Cog):
         winners = _winners_after_tiebreak(tally, winner_count)
         guild_id = cycle[CYCLE_GUILD_ID]
         cycle_kind = cycle[CYCLE_KIND] or "monthly"
-        period_label = await cycle_period_label_with_season(self.bot, cycle)
+        period_label = format_group_vote_label(
+            await get_group_vote_session_number(
+                self.bot, guild_id, cycle[CYCLE_ID], kind=cycle_kind,
+            )
+        )
 
         duration_info: dict[int, dict] = {}
         event_notes: list[str] = []
@@ -3488,6 +3646,28 @@ class VNCycleCog(commands.Cog):
                 if vndb_id not in promoted_pool_ids or nom_id not in duration_info:
                     continue
                 dinfo = duration_info[nom_id]
+                vn_info = None
+                try:
+                    vn_info = await from_vndb_id(self.bot, vndb_id)
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning("from_vndb_id failed for group read event %s: %s", vndb_id, exc)
+                romaji_title = (vn_info.title_en or "").strip() if vn_info else None
+                vn_description = None
+                if vn_info and getattr(vn_info, "description", None):
+                    try:
+                        raw_desc = await vn_info.get_normalized_description(max_length=None, plain=True)
+                        if raw_desc and raw_desc != "No description available.":
+                            vn_description = raw_desc
+                    except Exception as exc:  # noqa: BLE001
+                        _log.warning("description normalization failed for %s: %s", vndb_id, exc)
+                event_image = await _render_group_read_event_image(
+                    self.bot,
+                    vndb_id,
+                    dinfo["start_dt"],
+                    dinfo["end_dt"],
+                    dinfo["duration_days"],
+                    vn_info=vn_info,
+                )
                 event, ev_err = await _create_group_read_event(
                     guild_obj,
                     dinfo["title"],
@@ -3496,6 +3676,9 @@ class VNCycleCog(commands.Cog):
                     dinfo["end_dt"],
                     dinfo["duration_days"],
                     dinfo["estimated_hours"],
+                    image=event_image,
+                    romaji_title=romaji_title,
+                    vn_description=vn_description,
                 )
                 if event is not None:
                     ev_id = str(event.id)
@@ -3696,9 +3879,7 @@ class VNCycleCog(commands.Cog):
                             + "\n_…truncated._"
                         )
                     closed_embed = discord.Embed(
-                        title=style.title(
-                            "🗳️", f"{_kind_label(cycle_kind)} vote", period_label,
-                        ),
+                        title=style.title("🗳️", period_label),
                         description=description,
                         color=style.ACCENT,
                     )
@@ -3791,9 +3972,9 @@ class VNCycleCog(commands.Cog):
         if active:
             raise ValidationError(
                 "active cycle exists",
-                f"A {kind} vote (ID {active[CYCLE_ID]}) is already "
-                "running. Close or cancel it before reopening another "
-                f"{kind} vote.",
+                f"{format_group_vote_label(await get_group_vote_session_number(self.bot, interaction.guild.id, active[CYCLE_ID], kind=kind))} "
+                f"(ID {active[CYCLE_ID]}) is already running. Close or "
+                "cancel it before reopening another vote.",
             )
 
         # Atomic: reopen + drop redundant re-noms + demote winners +
@@ -3924,7 +4105,11 @@ class VNCycleCog(commands.Cog):
                 vote_ui=reopened[CYCLE_VOTE_UI],
             ))
 
-        period_label = await cycle_period_label_with_season(self.bot, target)
+        period_label = format_group_vote_label(
+            await get_group_vote_session_number(
+                self.bot, guild_id, cycle_id, kind=kind,
+            )
+        )
         overrides_note = (
             f" Now: {', '.join(applied_changes)}."
             if applied_changes else ""
@@ -3933,8 +4118,8 @@ class VNCycleCog(commands.Cog):
             guild_id, cycle_id, kind, target_month, target_end_month)
         await interaction.followup.send(
             style.ok(
-                f"{_kind_label(kind)} vote (ID {cycle_id}) reopened for "
-                f"**{period_label}**. Any previous winner is back as a "
+                f"**{period_label}** (ID {cycle_id}) reopened. "
+                f"Any previous winner is back as a "
                 f"nominee.{overrides_note}"
             )
             + "\nPress **Post vote message** in the channel where the vote "
@@ -3947,7 +4132,7 @@ class VNCycleCog(commands.Cog):
     async def _cancel(self, interaction, *, kind, **_):
         cycle = await _active_cycle(self.bot, interaction.guild.id, kind)
         if not cycle:
-            raise ValidationError("no active cycle", f"No {kind} vote is running.")
+            raise ValidationError("no active cycle", "No group vote is running.")
         # Drop any scheduled close so the timer doesn't fire after the
         # cycle has been moved to phase='closed'.
         self._cancel_scheduled_close(cycle[CYCLE_ID])
@@ -3964,7 +4149,8 @@ class VNCycleCog(commands.Cog):
         await self.bot.RUN(DatabaseQueries.CLOSE_CYCLE, (cycle[CYCLE_ID],))
         await interaction.followup.send(
             style.ok(
-                f"{_kind_label(kind)} vote cancelled. Its nominations are "
+                f"{format_group_vote_label(await get_group_vote_session_number(self.bot, interaction.guild.id, cycle[CYCLE_ID], kind=kind))} "
+                "cancelled. Its nominations are "
                 "kept; open voting again to vote on them."
             ),
             ephemeral=True,
@@ -4153,14 +4339,16 @@ class VNCycleCog(commands.Cog):
         kind_value = GROUP_READ_KIND
         start_month = GROUP_READ_PERIOD_SENTINEL
         end_month = GROUP_READ_PERIOD_SENTINEL
-        period_label = "Group Read"
+        period_label = format_group_vote_label(
+            await get_group_vote_session_number(self.bot, interaction.guild.id)
+        )
 
         try:
             active_gr = await _active_cycle(self.bot, interaction.guild.id, GROUP_READ_KIND)
             if active_gr and active_gr[CYCLE_PHASE] == "voting":
                 raise ValidationError(
                     "vote in progress",
-                    "The **Group Read** vote is already running, and its ballot "
+                    f"**{period_label}** is already running, and its ballot "
                     "was set when voting opened. Wait for it to close before "
                     "nominating for the next round.",
                 )

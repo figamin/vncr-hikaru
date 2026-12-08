@@ -323,6 +323,7 @@ class MonthlyBannerGenerator:
         bangumi_score: Optional[float] = None,
         bangumi_votes: Optional[int] = None,
         bangumi_rank: Optional[int] = None,
+        window_word: Optional[str] = None,
     ) -> io.BytesIO:
         # The cover fetch is the only async work in the render path. Pre-fetch
         # it here, then push the heavy synchronous PIL render onto a worker
@@ -355,6 +356,7 @@ class MonthlyBannerGenerator:
                 bangumi_score=bangumi_score,
                 bangumi_votes=bangumi_votes,
                 bangumi_rank=bangumi_rank,
+                window_word=window_word,
             )
         except Exception:
             logger.exception(
@@ -400,6 +402,7 @@ class MonthlyBannerGenerator:
         bangumi_score: Optional[float] = None,
         bangumi_votes: Optional[int] = None,
         bangumi_rank: Optional[int] = None,
+        window_word: Optional[str] = None,
     ) -> io.BytesIO:
         S = self.SCALE
         # When the cover is hidden the text block reclaims its column: it
@@ -637,7 +640,7 @@ class MonthlyBannerGenerator:
         # `month_days` may exceed 31 for multi-month windows (seasonal banners
         # span the full 3-month season). Pick "month" vs "season" wording so
         # the callout reads correctly in both cases.
-        window_word = "season" if month_days > 31 else "month"
+        window_word = window_word or ("season" if month_days > 31 else "month")
 
         # Three callout shapes:
         #   1. Jiten present + chars/day → focal big number "X chars/day"
@@ -905,6 +908,8 @@ async def render_banner_for_vn_entry(
     eyebrow_label: Optional[str] = None,
     period_label_override: Optional[str] = None,
     cover_mode: str = "shown",
+    duration_days_override: Optional[int] = None,
+    window_word: Optional[str] = None,
 ) -> io.BytesIO:
     """
     Build a banner from a hikaru `VN_Entry` + optional `JitenInfo` + optional
@@ -926,11 +931,14 @@ async def render_banner_for_vn_entry(
     cover and reflows the text block to the full width.
     """
     end_month = target_end_month or target_month
-    target_days = (
-        days_between_months(target_month, end_month)
-        if end_month != target_month
-        else days_in_month(target_month)
-    )
+    if duration_days_override is not None and duration_days_override > 0:
+        target_days = int(duration_days_override)
+    else:
+        target_days = (
+            days_between_months(target_month, end_month)
+            if end_month != target_month
+            else days_in_month(target_month)
+        )
     chars = jiten_data.character_count if jiten_data else None
     # Ceil, not floor: the figure is the minimum daily pace that actually
     # finishes the VN within the window. Floor would land a few hundred chars
@@ -994,6 +1002,7 @@ async def render_banner_for_vn_entry(
         bangumi_score=extras.get("bangumi_score"),
         bangumi_votes=extras.get("bangumi_votes"),
         bangumi_rank=extras.get("bangumi_rank"),
+        window_word=window_word,
     )
 
 

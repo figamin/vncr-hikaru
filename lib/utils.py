@@ -257,6 +257,45 @@ async def format_season_label_from_yyyy_mm(bot, yyyy_mm: str) -> str:
     return await format_season_label(bot, y, month_to_season_name(m))
 
 
+def format_group_vote_label(session_number: int) -> str:
+    """Human-friendly label like 'Group vote #1'."""
+    return f"Group vote #{session_number}"
+
+
+async def get_group_vote_session_number(
+    bot,
+    guild_id: Optional[int],
+    cycle_id: Optional[int] = None,
+    *,
+    kind: str = "group_read",
+) -> int:
+    """1-based per-guild session number for a group vote cycle or upcoming session.
+
+    When ``cycle_id`` is provided, counts cycles in ``guild_id`` up through
+    ``cycle_id`` (scoped to ``kind='group_read'`` when ``kind == 'group_read'``,
+    or all cycles in the guild otherwise). Falls back to ``cycle_id`` if the
+    row isn't found in DB (e.g. synthetic test rows).
+    When ``cycle_id`` is None, returns total group-read cycles for ``guild_id`` + 1.
+    """
+    if cycle_id is not None:
+        if guild_id is None:
+            return int(cycle_id)
+        query = (
+            DatabaseQueries.COUNT_GUILD_GROUP_VOTES_UP_TO
+            if kind == "group_read"
+            else DatabaseQueries.COUNT_GUILD_CYCLES_UP_TO
+        )
+        row = await bot.GET_ONE(query, (guild_id, cycle_id))
+        if row and row[0] and int(row[0]) > 0:
+            return int(row[0])
+        return int(cycle_id)
+
+    if guild_id is None:
+        return 1
+    row = await bot.GET_ONE(DatabaseQueries.COUNT_GUILD_GROUP_VOTES, (guild_id,))
+    return (int(row[0]) if row and row[0] else 0) + 1
+
+
 def validate_month_format(month: str) -> bool:
     """Validate month format (YYYY-MM)."""
     if not month or len(month) != 7:
@@ -1414,6 +1453,21 @@ class DatabaseQueries:
     FROM vn_cycles WHERE id = ?;
     """
 
+    COUNT_GUILD_GROUP_VOTES_UP_TO = """
+    SELECT COUNT(*) FROM vn_cycles
+    WHERE guild_id = ? AND kind = 'group_read' AND id <= ?;
+    """
+
+    COUNT_GUILD_GROUP_VOTES = """
+    SELECT COUNT(*) FROM vn_cycles
+    WHERE guild_id = ? AND kind = 'group_read';
+    """
+
+    COUNT_GUILD_CYCLES_UP_TO = """
+    SELECT COUNT(*) FROM vn_cycles
+    WHERE guild_id = ? AND id <= ?;
+    """
+
     SET_CYCLE_PHASE = """
     UPDATE vn_cycles SET phase = ? WHERE id = ?;
     """
@@ -1997,7 +2051,9 @@ class DatabaseQueries:
     # nominated rows).
     # Bind: (displayed_month, displayed_month, guild_id).
     GET_VN_TITLES_FOR_MONTH = _VN_TITLES_FULL_SELECT + f"""
-    WHERE vt.start_month <= ? AND vt.end_month >= ?
+    WHERE ((vt.start_month <= ? AND vt.end_month >= ?)
+           OR (vt.status = 'nominated' AND vt.start_month = 'group_read'
+               AND vt.end_month = 'group_read'))
       AND (vt.guild_id IS NULL OR vt.guild_id = ?)
     ORDER BY {_POOL_STATUS_ORDER}, vt.start_month DESC, vt.id DESC;
     """
@@ -2005,7 +2061,9 @@ class DatabaseQueries:
     # Same as GET_VN_TITLES_FOR_MONTH but across every guild.
     # Bind: (displayed_month, displayed_month).
     GET_VN_TITLES_FOR_MONTH_GLOBAL = _VN_TITLES_FULL_SELECT + f"""
-    WHERE vt.start_month <= ? AND vt.end_month >= ?
+    WHERE ((vt.start_month <= ? AND vt.end_month >= ?)
+           OR (vt.status = 'nominated' AND vt.start_month = 'group_read'
+               AND vt.end_month = 'group_read'))
     ORDER BY {_POOL_STATUS_ORDER}, vt.start_month DESC, vt.id DESC;
     """
 
