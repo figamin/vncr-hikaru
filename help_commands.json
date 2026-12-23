@@ -100,6 +100,15 @@
       "example": "/server_leaderboard season:Winter"
     },
     {
+      "name": "/play",
+      "category": "club",
+      "short_description": "Get a private link to play one of this server's browser games.",
+      "usage": "/play [game:<name>]",
+      "description": "Gives you a private link that lets your browser into the game until the time shown. Run it again whenever you need a new link. The reply also has a code to paste if you want to play in a different browser. Anyone who has your link can use it, so keep it to yourself.",
+      "parameters": "• `game`: Optional - The game to play. Needed only when this server has more than one",
+      "example": "/play"
+    },
+    {
       "name": "/vndb",
       "category": "vndb",
       "short_description": "A VN's page: details, VNDB/EGS/Bangumi scores, and who read it in this server.",

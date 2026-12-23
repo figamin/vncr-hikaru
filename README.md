@@ -16,6 +16,8 @@ A Discord bot for visual-novel reading clubs. Members log what they finish, vote
 
 **Leaderboards.** Rank users by points. `/server_leaderboard` ranks across servers.
 
+**Browser game access (optional).** `/play` gives members a timed private link to browser games that are locked to the server.
+
 **Role rewards (optional).** Per-guild points-to-role mapping configured in `cogs/role_rewards.py`. No-ops in any guild not listed.
 
 ## Setup
@@ -38,6 +40,7 @@ AUTHORIZED_USERS=<your_user_id>
 # Optional
 DB_BACKUP_CHANNEL=0        # Channel ID for startup/scheduled DB backups (0 disables)
 LOG_FILE=hikaru_bot.log    # Log file path
+GAME_ACCESS_SECRET=        # Signs /play links; openssl rand -hex 32
 
 # VNCR PostgreSQL multi-database backend (optional; falls back to HTTP APIs if unset)
 VNCR_PG_ENABLED=true
@@ -106,6 +109,12 @@ The slash commands below are organized into groups. `/help` inside Discord rende
 | `/vndb_leaderboard` | VN rankings: most-read, highest- and lowest-rated VNs (3+ votes). |
 | `/vndb_user_leaderboard` | Member rankings (most finished, most votes) with each member's VNDB profile; all-time lists every linked member. |
 
+### Games
+
+| Command | Description |
+| --- | --- |
+| `/play` | A private, timed link to one of this server's browser games. |
+
 ### Stats
 
 | Command | Description |
@@ -137,6 +146,7 @@ The slash commands below are organized into groups. `/help` inside Discord rende
 | `/manage_reward_points` | Manually award points to a user. Useful for events, read-alongs, etc. |
 | `/manage_log` | Backfill a reading log on behalf of another user. Same point logic as `/finish`. |
 | `/manage_vndb_link` | Remove a member's VNDB link. |
+| `/manage_games` | Bot operators only: add, update, remove or list the games `/play` offers, and show a game's site key. |
 | `/manage_visibility` | Private panel: choose the channels where replies are public, or make the whole server public. |
 
 ### Meta
@@ -162,6 +172,18 @@ The slash commands below are organized into groups. `/help` inside Discord rende
 **VNDB list sync.** Linked lists are cached in `vndb_ulist` and refreshed every 24 hours by a background loop, one user at a time, paced well under VNDB's request budget. Only entries VNDB serves without a token (public labels) are visible. VNDB's API and dumps do not include review texts, so `/ratings` uses list notes and votes.
 
 **Migrations** in [`lib/migrations.py`](lib/migrations.py) are idempotent and run before any cog loads. They re-raise on failure so the container restart-loops rather than running on a half-applied schema. Each destructive schema step persists a `*_backup` table inside the DB. Pure data-invalidation steps (e.g. the cover-blur cache wipe) skip the backup, since the data is recoverable from external sources.
+
+## Browser game access (optional)
+
+`/play` hands out links to games hosted elsewhere. Each link carries a code with its expiry time, signed with a key that only the bot and that game's server know. The game checks the code itself, so it never contacts the bot.
+
+1. Set `GAME_ACCESS_SECRET` (at least 32 characters, `openssl rand -hex 32`) and restart. When deploying with the GitHub workflow, add it as a repository secret.
+2. In the server that should offer the game, run `/manage_games action:Add or update game:megami name:戦女神 url:https://example.com/megami/ hours:168`. Add `role:` to limit it to one role.
+3. Copy the `GAME_ACCESS_KEY` from the private reply into the game server's settings and restart the game.
+
+To lock another game, give [docs/game-access.md](docs/game-access.md) to an AI session working on that game. It holds the full contract and a ready-made gate.
+
+A game is offered only in servers where it was added. Links can't be cancelled one by one: removing a game or a member's role stops new links, and links already given out work until they expire.
 
 ## Role rewards (optional)
 

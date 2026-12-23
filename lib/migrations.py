@@ -66,6 +66,7 @@ async def run_migrations(bot) -> None:
         await _create_vndb_link_tables(bot)
         await _create_reply_visibility_tables(bot)
         await _add_group_read_fields(bot)
+        await _create_game_access_tables(bot)
     except Exception:
         _log.exception("Migrations failed; aborting startup so the container restart-loops cleanly")
         raise
@@ -1371,6 +1372,31 @@ async def _create_reply_visibility_tables(bot) -> None:
             guild_id INTEGER NOT NULL,
             command_name TEXT NOT NULL,
             PRIMARY KEY (guild_id, command_name)
+        );
+        """
+    )
+
+
+async def _create_game_access_tables(bot) -> None:
+    """Browser games offered through /play, and the servers that offer them.
+    Site keys are derived from GAME_ACCESS_SECRET, never stored here."""
+    await bot.RUN(
+        """
+        CREATE TABLE IF NOT EXISTS access_games (
+            game_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            hours INTEGER NOT NULL
+        );
+        """
+    )
+    await bot.RUN(
+        """
+        CREATE TABLE IF NOT EXISTS access_game_servers (
+            game_id TEXT NOT NULL,
+            guild_id INTEGER NOT NULL,
+            role_id INTEGER,
+            PRIMARY KEY (game_id, guild_id)
         );
         """
     )

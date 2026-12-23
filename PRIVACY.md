@@ -1,6 +1,6 @@
 # Hikaru Privacy Policy
 
-_Last updated: 2026-09-29_
+_Last updated: 2026-12-23_
 
 Hikaru is an open source Discord bot for visual novel reading clubs. It mainly
 lets members log the visual novels they finish, with a short optional review.
@@ -22,6 +22,9 @@ In its own database on the host:
   `/vndb_leaderboard`, alongside your Discord display name, the same as on VNDB
   itself. `/ratings` and `/vndb` show names only to members of a server you
   logged a read or linked your account in.
+
+When you use `/play`, the bot's log file records your user ID, the server, the
+game and when the access ends. The link itself contains nothing about you.
 
 ## What it does not store
 

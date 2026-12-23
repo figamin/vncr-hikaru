@@ -123,7 +123,7 @@ LEADERBOARD_TIMEFRAME_CHOICES = [
 # content. Categories not listed here are grouped under "Other" so a mistyped
 # category in the JSON still shows up rather than silently disappearing.
 _HELP_CATEGORY_ORDER = [
-    ("club",    "🌸 VN Club", "Log reads, ratings, profiles, leaderboards, settings"),
+    ("club",    "🌸 VN Club", "Log reads, ratings, profiles, leaderboards, games, settings"),
     ("vndb",    "🔗 VNDB", "Look up VNs, link your VNDB account, VNDB rankings"),
     ("picks",   "🗓️ Picks & voting", "This server's picks, banners, themes and votes"),
     ("manager", "🛠️ Manager", "Tools for server managers"),
