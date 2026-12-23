@@ -96,12 +96,15 @@ class GameAccess(commands.Cog):
             )
             embed.add_field(
                 name="Playing in a different browser?",
-                value=f"Open {chosen.url} there and paste this code:\n```\n{code}\n```",
+                value=f"Open {chosen.url} there and paste the code from the next message.",
                 inline=False,
             )
             view = discord.ui.View()
             view.add_item(discord.ui.Button(label="Play", url=ga.access_link(chosen.url, code)))
             await interaction.followup.send(embed=embed, view=view, ephemeral=True)
+            # Discord's mobile apps copy a whole message at once, formatting
+            # marks included, so the code is alone in its own plain message.
+            await interaction.followup.send(code, ephemeral=True)
         except Exception as e:  # noqa: BLE001
             await handle_command_error(interaction, e)
 

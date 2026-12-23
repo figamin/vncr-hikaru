@@ -43,7 +43,7 @@ Valid at time 1999999999, expired at 2000000000.
    - otherwise: 401 with the access page and a note that the code is invalid or expired.
 4. **Cookie:** named `<game>_access` (unique per game, since games may share a domain), value = the code, `HttpOnly; SameSite=Lax; Path=/; Max-Age=<seconds left>`, plus `Secure` when the visitor uses HTTPS. Behind a reverse proxy, read that from `X-Forwarded-Proto`. Check the signature and expiry on every request; don't rely on `Max-Age`.
 5. **No valid code:** the start page answers 401 with the access page. Everything else answers a plain 401.
-6. **Access page:** says to run `/play` with the Hikaru bot in Discord, and has a form (`GET ./`, field `access`) for pasting the code. Accept a pasted full link too. Discord often opens links in its own built-in browser, so this is how people get into their normal one.
+6. **Access page:** says to run `/play` with the Hikaru bot in Discord, and has a form (`GET ./`, field `access`) for pasting the code. Find the code anywhere in the pasted text, so a full link or a whole Discord message works too. Discord often opens links in its own built-in browser, so this is how people get into their normal one.
 7. **`Cache-Control: no-store`** on the redirect, the access page and every 401. Protected files must not be `public` or cached by a CDN.
 8. **Expiry during play:** a loaded page can keep running after access ends. Expose the seconds left (for example `accessLeft` in an existing config endpoint) and, in the page:
    - warn during the last ten minutes: "run `/play` in Discord and open the new link in this browser";
@@ -72,7 +72,7 @@ export function checkCode(key, text, now = Date.now() / 1000) {
 const page = (title, message) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title>
 <style>body{background:#15110e;color:#efe6da;font:16px/1.5 system-ui,sans-serif;display:grid;place-items:center;min-height:90vh;margin:0;padding:16px}main{max-width:420px}h1{font-size:22px;color:#d9a441}code{background:#3a2f25;padding:2px 6px;border-radius:4px}label{display:block;margin-top:24px}input,button{font:inherit;color:inherit;background:#1f1914;border:1px solid #6b5846;border-radius:5px;padding:8px}form div{display:flex;gap:8px;margin-top:4px}input{flex:1;min-width:0}button{background:#b3261e;cursor:pointer}</style>
 <main><h1>${title}</h1>${message ? `<p role="alert"><strong>${message}</strong></p>` : ''}<p>You need an access link to play. In Discord, run <code>/play</code> with the Hikaru bot and open the link it gives you.</p>
-<form action="./"><label for="code">Playing in a different browser? Paste the code from Hikaru.</label><div><input id="code" name="access" autocomplete="off" required><button>Play</button></div></form></main></html>`;
+<form action="./"><label for="code">Playing in a different browser? Paste the code from Hikaru, or Hikaru's whole message.</label><div><input id="code" name="access" autocomplete="off" required><button>Play</button></div></form></main></html>`;
 
 /**
  * Returns gate({ path, query, cookies, https }) for one site. Call it before anything else is served.

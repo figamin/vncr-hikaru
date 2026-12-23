@@ -99,7 +99,8 @@ async def test_play_gives_a_private_working_link(cog):
     assert url.startswith("https://x.example/megami/?access=")
     assert abs(expires - time.time() - 48 * 3600) < 5
     assert code == ga.make_code(key, expires)
-    assert code in inter.text()
+    # Alone in its own message, so copying it on a phone copies only the code.
+    assert inter.sent[1] == {"content": code, "ephemeral": True}
     assert key not in inter.text() and key not in url
 
 
